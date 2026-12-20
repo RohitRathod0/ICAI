@@ -114,14 +114,23 @@ def classify_line(raw: str) -> str:
     if not raw.strip():
         return "B"
     cells = split_cells(raw)
+    tokens = raw.split()
+    numeric = sum(bool(re.fullmatch(r"[(₹]?-?\d[\d,]*(\.\d+)?%?\)?", t)) for t in tokens)
+    if numeric >= 3 and numeric * 2 >= len(tokens) and len(raw.strip()) <= 100:
+        return "N"  # narrow-column numeric row ("MPS 185 MPS 210 MPS 252")
     if len(cells) < 2:
         return "O"
     if any(is_numeric_cell(c) for c in cells[1:]):
         return "N"
+    if any(c.strip() in ("₹", "%", "Rs.", "$", "(₹)", "₹ in lakhs", "Amount") for c in cells):
+        return "C"  # header row with a currency/unit column
     words_per_cell = sum(len(c.split()) for c in cells) / len(cells)
     if len(cells) > 8 or (len(cells) >= 4 and words_per_cell <= 1.5):
         return "O"  # justified prose: many one-word "cells"
     return "C"
+
+
+MAX_BLANK_GAP = 4
 
 
 def find_tables(lines: list[str]) -> list[tuple[int, int]]:
@@ -140,11 +149,23 @@ def find_tables(lines: list[str]) -> list[tuple[int, int]]:
                 last_row = j
                 j += 1
                 continue
-            # allow one gap line (blank, or a short wrapped cell) if a row follows
-            nxt = j + 1
-            short_wrap = k == "O" and len(lines[j].strip()) <= 50 and lines[j].startswith(" " * 8)
-            if (k == "B" or short_wrap) and nxt < n and kinds[nxt] in "NC":
-                j += 1
+            # Allow a short gap if another row follows: one wrapped cell, or up to
+            # MAX_BLANK_GAP blank lines (a table continuing across a page break, whose
+            # running header/footer was removed). After blanks only a numeric row continues.
+            nxt, blanks, wraps = j, 0, 0
+            while nxt < n and blanks <= MAX_BLANK_GAP and wraps <= 1:
+                kk = kinds[nxt]
+                if kk == "B":
+                    blanks += 1
+                elif kk == "O" and len(lines[nxt].strip()) <= 50 and lines[nxt].startswith(" " * 8):
+                    wraps += 1
+                else:
+                    break
+                nxt += 1
+            ok = nxt < n and blanks <= MAX_BLANK_GAP and wraps <= 1 and (
+                kinds[nxt] == "N" or (kinds[nxt] == "C" and blanks <= 1))
+            if ok and nxt > j:
+                j = nxt
                 continue
             break
         end = last_row + 1
@@ -262,6 +283,7 @@ class Segmenter:
         self.is_qa_doc = doc_type in ("suggested_answer", "mtp")
         self.paper_part: str | None = None
         self.last_q = 0
+        self.pending_no: tuple[str, int] | None = None
         self.segments: list[Segment] = []
         self.path: list[tuple[int, str]] = []   # (depth, title)
         self.section_no: str | None = None
@@ -354,6 +376,17 @@ class Segmenter:
 
     def _line(self, raw: str, page: int) -> None:
         s = re.sub(r"\s+", " ", raw).strip()
+        # A section number alone on its line ("1.2") is joined to a caps heading that follows.
+        if re.fullmatch(r"\d{1,2}(\.\d{1,2}){1,3}\.?", s):
+            self.pending_no = (s.rstrip("."), page)
+            return
+        if self.pending_no and s:
+            number, npage = self.pending_no
+            self.pending_no = None
+            if is_caps_heading(s):
+                s = f"{number} {s}"
+            else:
+                self._add(number, npage)        # not a heading: keep the number as text
         in_atomic = self.cur is not None and self.cur.kind in ("illus", "qa")
         if not s:
             if self.cur is not None and self.cur.kind == "para":

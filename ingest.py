@@ -62,13 +62,11 @@ def parse_path(rel_path: str) -> dict:
         m = _PAPER_FILE_RE.match(stem)
         # Single-paper files name the subject; group files are refined per chunk.
         meta["subject"] = m.group(1).strip() if m else stem
-        meta["chapter"] = meta["exam_session"]
         meta["framework"] = None
     elif top.lower() == "model test paper":
         meta["doc_type"] = "mtp"
         meta["exam_session"] = "MTP"
         meta["subject"] = stem
-        meta["chapter"] = "MTP"
         meta["framework"] = None
     else:
         # Sub-folders that are not "Chapter N" are paper parts (FM / SM / Part 2 Other Laws).
@@ -139,7 +137,8 @@ def extract_file(pdf_path: str, rel_path: str) -> list[dict]:
         for i, page in enumerate(doc):
             text = page.get_text("text", sort=True)
             ocr = False
-            if len(text.strip()) < config.OCR_MIN_CHARS:
+            ocr_attempted = len(text.strip()) < config.OCR_MIN_CHARS
+            if ocr_attempted:
                 try:
                     ocr_text = _ocr_page(page)
                     if len(ocr_text.strip()) > len(text.strip()):
@@ -153,6 +152,7 @@ def extract_file(pdf_path: str, rel_path: str) -> list[dict]:
                 "page": i + 1,
                 "text": text,
                 "ocr": ocr,
+                "ocr_attempted": ocr_attempted,
             })
     return records
 

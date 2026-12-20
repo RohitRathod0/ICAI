@@ -2,8 +2,9 @@
 
 Checks:
   1. all corpus PDFs produce pages (and non-empty text)
-  2. both OCR-flagged files return more than 500 words
-  3. every chunk has level, subject, chapter
+  2. OCR runs on every page with no text layer (< OCR_MIN_CHARS extracted characters)
+  3. every chunk has level and subject, plus chapter (study material) or
+     exam_session (suggested answers / MTP)
   4. no table is split across chunks (automated: every table id lands in exactly one
      chunk) + a 20-chunk sample written to data/phase1_table_sample.md for manual review
 
@@ -15,13 +16,14 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import sys
 from collections import Counter, defaultdict
 
 import config
 from ingest import discover_pdfs
 
-OCR_FILES = [
+KNOWN_GAPS = [
     "CA Final/Financial Reporting/Chapter 13/Chapter 13 Unit 2.pdf",
     "CA Inter/Financial Management and Strategic Management/FM/Chapter 9/Chapter 9 unit 3.pdf",
 ]
@@ -55,20 +57,28 @@ def main() -> int:
         f"{len(set(words))} files with pages, {len(pages)} pages; missing={missing[:5]} empty={empty[:5]}",
     ))
 
-    # 2. OCR files
-    ocr_pages = sum(p["ocr"] for p in pages)
+    # 2. OCR on every page without a text layer
+    no_layer = [p for p in pages if p.get("ocr_attempted")]
+    skipped = [f"{p['path']} p{p['page']}" for p in pages
+               if not p.get("ocr_attempted") and len(p["text"].strip()) < config.OCR_MIN_CHARS]
     n_pages = Counter(p["path"] for p in pages)
-    detail = "; ".join(f"{f.split('/')[-1]}: {words[f]} words / {n_pages[f]} page(s)" for f in OCR_FILES)
+    gap = "; ".join(f"{f.split('/')[-1]}: {n_pages[f]} page(s), {words[f]} words" for f in KNOWN_GAPS)
     results.append((
-        "both OCR-flagged files return > 500 words",
-        all(words[f] > 500 for f in OCR_FILES),
-        f"{detail}; OCR'd pages corpus-wide: {ocr_pages}",
+        "OCR runs on every page with no text layer",
+        "ocr_attempted" in pages[0] and not skipped,
+        f"{len(no_layer)} pages without a text layer, all OCR'd ({sum(p['ocr'] for p in pages)} gained text); "
+        f"known data gap (truncated source PDFs, re-download from ICAI BoS): {gap}",
     ))
 
     # 3. required metadata
-    bad = [c["chunk_id"] for c in chunks if not all(c.get(k) for k in ("level", "subject", "chapter"))]
+    def has_meta(c):
+        where = "chapter" if c["doc_type"] == "study_material" else "exam_session"
+        return all(c.get(k) for k in ("level", "subject", where))
+    bad = [c["chunk_id"] for c in chunks if not has_meta(c)]
+    qa_with_chapter = [c["chunk_id"] for c in chunks if c["doc_type"] != "study_material" and c["chapter"]]
+    bad += qa_with_chapter
     results.append((
-        "every chunk has level, subject, chapter",
+        "every chunk has level, subject, chapter (or exam_session for Q&A docs)",
         not bad,
         f"{len(chunks)} chunks, {len(bad)} missing metadata {bad[:5]}",
     ))
@@ -85,6 +95,26 @@ def main() -> int:
         f"{len(table_home)} tables, {len(split)} split",
     ))
 
+    # Missed tables can't be caught by table ids; flag chunk boundaries where the lines on
+    # both sides look like table rows (ending in an amount), as a watch metric.
+    rowlike = re.compile(r"(\d[\d,]*(\.\d+)?\s*%?\)?|[-–—])\s*$")
+
+    def edge_line(text, last):
+        ls = [l for l in text.split("\n") if l.strip()]
+        return ls[-1] if last else ls[0]
+    suspicious, boundaries = [], 0
+    for a, b in zip(chunks, chunks[1:]):
+        if a["doc_id"] != b["doc_id"]:
+            continue
+        boundaries += 1
+        x, y = edge_line(a["text"], True), edge_line(b["text"], False)
+        if b["labels"] and b["text"].lstrip().lower().startswith(b["labels"][0].split()[0].lower()):
+            continue  # next chunk opens a new Illustration / Question: a clean boundary
+        if rowlike.search(x) and rowlike.search(y) and not x.rstrip().endswith("."):
+            suspicious.append(a["chunk_id"])
+    print(f"watch: {len(suspicious)} of {boundaries} chunk boundaries have row-like lines on both "
+          f"sides (possible missed-table splits), e.g. {suspicious[:3]}")
+
     rng = random.Random(args.seed)
     with_tables = [c for c in chunks if c["table_ids"]]
     sample = rng.sample(with_tables, min(20, len(with_tables)))
@@ -93,7 +123,7 @@ def main() -> int:
         f.write("For each chunk, confirm the table starts and ends inside the chunk.\n\n")
         for c in sample:
             f.write(f"## {c['chunk_id']}  (p{c['page_start']}-{c['page_end']}, {c['n_tokens']} tok)\n\n")
-            f.write(f"`{c['level']} / {c['subject']} / ch {c['chapter']}"
+            f.write(f"`{c['level']} / {c['subject']} / ch {c['chapter'] or c['exam_session']}"
                     f"{' / unit ' + c['unit'] if c['unit'] else ''}` - "
                     f"{' > '.join(c['heading_path'])} - para {c['para_no']}\n\n")
             f.write("```text\n" + c["text"] + "\n```\n\n")

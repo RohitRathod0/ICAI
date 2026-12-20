@@ -22,8 +22,8 @@ from ingest import parse_path
      dict(chapter="11", unit="Annexure", framework="AS")),
     ("CA Final/Financial Reporting/Annexure.pdf", dict(chapter="Annexure", unit=None)),
     ("CA Inter/Suggested Answers/May 25/Paper 3B - GST.pdf",
-     dict(doc_type="suggested_answer", subject="GST", exam_session="May 25", chapter="May 25")),
-    ("CA Inter/Model Test Paper/Group 1 Paper.pdf", dict(doc_type="mtp", chapter="MTP")),
+     dict(doc_type="suggested_answer", subject="GST", exam_session="May 25", chapter=None)),
+    ("CA Inter/Model Test Paper/Group 1 Paper.pdf", dict(doc_type="mtp", exam_session="MTP", chapter=None)),
 ])
 def test_parse_path(path, expect):
     meta = parse_path(path)
@@ -109,3 +109,21 @@ def test_compulsory_line_is_not_a_question():
                   doc_type="suggested_answer")
     labels = [l for c in chunks for l in c["labels"]]
     assert labels == ["Question 1"]
+
+
+def test_table_continues_across_page_break():
+    lines = (TABLE + ["", "", "", ""] +
+             ["   Trade payables                  10,000     Receivables          20,000"])
+    assert chunk.find_tables(lines) == [(0, len(lines))]
+
+
+def test_narrow_column_numeric_rows_form_a_table():
+    lines = ["Spot rate", "2 months swap points 70 90", "3 months swap points 160 186"]
+    assert chunk.find_tables(lines) == [(1, 3)]
+
+
+def test_orphan_section_number_joins_caps_heading():
+    pad = [f"Line {w} of body text." for w in "abcd"]   # keep "1.2" off the page edges
+    chunks = _doc(["1.1 INTRODUCTION"] + pad + ["1.2", "OBJECTIVES OF AS 21",
+                   "Text about the objectives."] + pad)
+    assert "1.2 OBJECTIVES OF AS 21" in chunks[0]["text"]
