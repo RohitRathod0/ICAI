@@ -65,6 +65,10 @@ RRF_K = 60
 RERANK_TOP_N = 40               # fused candidates sent to the cross-encoder
 MAX_PER_DOC = 3                 # diversity: at most 3 chunks per doc_id in the final top-k
 FINAL_K = 8
+# Answer prompt budget (system + sources + question, cl100k tokens). Groq's free tier
+# rejects a request whose prompt plus expected output passes 8,000 tokens/minute, so the
+# lowest-ranked sources are dropped until the prompt fits. Same budget for every system.
+PROMPT_TOKEN_BUDGET = 6000
 
 # --- LLM (Groq, OpenAI-compatible) -------------------------------------------
 try:

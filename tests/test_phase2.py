@@ -52,3 +52,14 @@ def test_normalize_citation_marks():
     from answer import normalize_citation_marks
     assert normalize_citation_marks("Variable【3】 | Fixed【2†L4-L9】 and [1, 4].") == \
         "Variable[3] | Fixed[2] and [1][4]."
+
+
+def test_prompt_budget_drops_lowest_ranked_sources():
+    from answer import build_user_prompt
+    chunks = [{"chunk_id": f"c{i}", "doc_type": "study_material", "level": "CA Inter",
+               "subject": "Auditing & Ethics", "chapter": 1, "unit": None, "part": None,
+               "para_no": None, "page_start": 1, "heading_path": ["H"], "text": "word " * 400} for i in range(8)]
+    user, kept = build_user_prompt("What is audit?", chunks, budget=1500)
+    assert 1 <= len(kept) < 8 and [c["chunk_id"] for c in kept] == [f"c{i}" for i in range(len(kept))]
+    _, all_kept = build_user_prompt("What is audit?", chunks, budget=100_000)
+    assert len(all_kept) == 8

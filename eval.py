@@ -175,7 +175,8 @@ def run_config(system: str) -> dict:
     return {"system": system, "llm": config.LLM_MODEL, "reasoning_effort": config.REASONING_EFFORT,
             "judge": config.JUDGE_MODEL, "judge_reasoning_effort": config.JUDGE_REASONING_EFFORT,
             "embed": config.EMBED_MODEL_HUB, "rerank": config.RERANK_MODEL_HUB, "k": config.FINAL_K,
-            "rerank_max_length": config.RERANK_MAX_LENGTH}
+            "rerank_max_length": config.RERANK_MAX_LENGTH,
+            "prompt_token_budget": config.PROMPT_TOKEN_BUDGET}
 
 
 def main() -> None:
@@ -226,7 +227,7 @@ def main() -> None:
                 t0 = time.time()
                 try:
                     res = system(item["question"])
-                    sources = [chunks_meta[c] for c in res["retrieved"]]
+                    sources = [chunks_meta[c] for c in res.get("sources_sent") or res["retrieved"]]
                     recall, all_hit = retrieval_recall(item["gold_docs"], res["retrieved"],
                                                        catalog, chunks_meta)
                     corr = judge_correctness(item, res["answer"])

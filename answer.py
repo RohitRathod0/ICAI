@@ -68,14 +68,30 @@ def resolve_citations(text: str, chunks: list[dict]) -> tuple[str, list[dict]]:
     return out, citations
 
 
+def _n_tokens(text: str) -> int:
+    import tiktoken
+    return len(tiktoken.get_encoding(config.TOKENIZER).encode(text))
+
+
+def build_user_prompt(question: str, chunks: list[dict],
+                      budget: int = config.PROMPT_TOKEN_BUDGET) -> tuple[str, list[dict]]:
+    """Drop the lowest-ranked chunks until system + user prompt fit the budget (keeps >= 1)."""
+    chunks = list(chunks)
+    while True:
+        user = f"Sources:\n\n{format_sources(chunks)}\n\n===\n\nQuestion: {question}"
+        if len(chunks) <= 1 or _n_tokens(SYSTEM) + _n_tokens(user) <= budget:
+            return user, chunks
+        chunks.pop()
+
+
 def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -> dict:
-    user = f"Sources:\n\n{format_sources(chunks)}\n\n===\n\nQuestion: {question}"
+    user, chunks = build_user_prompt(question, chunks)
     resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
                     model=model)
     raw = normalize_citation_marks(resp["text"])
     answer, citations = resolve_citations(raw, chunks)
     return {"answer": answer, "raw_answer": raw, "citations": citations, "llm": resp,
-            "llm_seconds": resp["seconds"]}
+            "llm_seconds": resp["seconds"], "sources_sent": [c["chunk_id"] for c in chunks]}
 
 
 def normalize_citation_marks(text: str) -> str:
@@ -97,7 +113,8 @@ def answer(question: str, filters: dict | None = None, k: int = config.FINAL_K,
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
-        "trace": {"retrieval": trace},
+        "trace": {"retrieval": trace,
+                  "sources_dropped": len(chunks) - len(out["sources_sent"])},
         "tokens": out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })
