@@ -57,3 +57,8 @@ def test_parse_verdicts_tolerates_lists_and_strings():
     got = parse_verdicts([{"claim": 1, "source": [1, 2], "supported": True},
                           {"claim": "2", "source": "3", "supported": False}, "junk"])
     assert got == {(1, 1): True, (1, 2): True, (2, 3): False}
+
+
+def test_citation_pairs_marker_after_full_stop():
+    claims = citation_pairs("- **Common purpose** – it creates unanimity of purpose. [1]  \n- It guides resource allocation in the firm. [2][3]")
+    assert [ns for _, ns in claims] == [[1], [2, 3]]

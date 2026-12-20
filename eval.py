@@ -20,6 +20,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import csv
 import json
 import re
@@ -41,7 +42,8 @@ Score 0.5 if it is partly right: correct approach or conclusion but missing key 
 Score 0 if it is wrong, mostly missing, or says it cannot answer.
 Ignore citation tags and formatting. Return JSON: {"score": 0 | 0.5 | 1, "reason": "<one sentence>"}"""
 
-JUDGE_CITATIONS = """You check citations in an answer. For each numbered claim, decide whether the cited source text supports the claim (the claim follows from the source, possibly together with other cited sources for that same claim).
+JUDGE_CITATIONS = """You check citations in an answer to an exam question. For each numbered claim, decide whether the cited source text supports the claim: the claim follows from the source, possibly together with other cited sources for that same claim.
+A claim that applies a definition, rule, classification or example from the source to the specific facts of the question IS supported when the source's rule covers the case (e.g. the source lists "salary paid to office staff" as an administrative overhead, and the claim says the general manager's salary is an administration cost). Mark a claim unsupported only when the source does not contain the rule or fact the claim relies on, or contradicts it. Ignore formatting (table rows, bullets) and arithmetic done on figures taken from the question.
 Return JSON: {"verdicts": [{"claim": <claim number>, "source": <source number>, "supported": true | false}, ...]} with one entry per (claim, source) pair listed."""
 
 
@@ -96,6 +98,8 @@ _CLAIM_RE = re.compile(r"[^.\n!?]*?(?:\[\d{1,2}\])+[^\[\n]*?(?=[.\n!?]|$)")
 def citation_pairs(raw_answer: str) -> list[tuple[str, list[int]]]:
     """Split the raw answer (with [n] markers) into claims and the sources each cites."""
     claims = []
+    # "... direction. [1]" -> "... direction [1]." so a trailing marker stays with its sentence
+    raw_answer = re.sub(r"([.!?])((?:\s*\[\d{1,2}\])+)", r"\2\1", raw_answer)
     for sent in re.split(r"(?<=[.!?])\s+|\n+", raw_answer):
         nums = [int(n) for n in re.findall(r"\[(\d{1,2})\]", sent)]
         text = re.sub(r"\[\d{1,2}\]", "", sent).strip()
@@ -137,7 +141,9 @@ def judge_citations(raw_answer: str, sources: list[dict]) -> dict:
     expected = {(i, n) for i, (_, ns) in enumerate(claims, 1) for n in ns}
     got = parse_verdicts(verdicts)
     supported = sum(1 for p in expected if got.get(p, False))
-    return {"pairs": len(expected), "supported": supported, "precision": supported / len(expected)}
+    return {"pairs": len(expected), "supported": supported, "precision": supported / len(expected),
+            "verdicts": [{"claim": t, "source": n, "supported": got.get((i, n), False)}
+                         for i, (t, ns) in enumerate(claims, 1) for n in ns]}
 
 
 # --------------------------------------------------------------------------
@@ -176,7 +182,8 @@ def run_config(system: str) -> dict:
             "judge": config.JUDGE_MODEL, "judge_reasoning_effort": config.JUDGE_REASONING_EFFORT,
             "embed": config.EMBED_MODEL_HUB, "rerank": config.RERANK_MODEL_HUB, "k": config.FINAL_K,
             "rerank_max_length": config.RERANK_MAX_LENGTH,
-            "prompt_token_budget": config.PROMPT_TOKEN_BUDGET}
+            "prompt_token_budget": config.PROMPT_TOKEN_BUDGET,
+            "judge_prompts": hashlib.sha1((JUDGE_CORRECTNESS + JUDGE_CITATIONS).encode()).hexdigest()[:10]}
 
 
 def main() -> None:
@@ -246,7 +253,9 @@ def main() -> None:
                     "citation_pairs": cit["pairs"], "citation_supported": cit["supported"],
                     "tokens": res["tokens"], "seconds": res["seconds"],
                     "retrieved": res["retrieved"], "gold_docs": item["gold_docs"],
-                    "answer": res["answer"], "trace": res.get("trace"),
+                    "answer": res["answer"], "raw_answer": res.get("raw_answer"),
+                    "sources_sent": res.get("sources_sent"),
+                    "citation_verdicts": cit.get("verdicts"), "trace": res.get("trace"),
                 }
                 rows.append(row)
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
