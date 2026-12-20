@@ -3,3 +3,11 @@ pytesseract>=0.3.10
 pillow>=10
 tiktoken>=0.7
 pytest>=8
+# Phase 2+ (install torch with CUDA first: pip install torch --index-url https://download.pytorch.org/whl/cu124)
+torch>=2.4
+sentence-transformers>=3.0
+accelerate>=0.30
+chromadb>=0.5
+rank_bm25>=0.2.2
+openai>=1.40
+python-dotenv>=1.0

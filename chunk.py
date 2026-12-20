@@ -336,6 +336,8 @@ class Segmenter:
             return
         if number:
             self.section_no = number
+            # Numbered sections are not children of labels like LEARNING OUTCOMES.
+            self.path = [(d, t) for d, t in self.path if not _MAJOR_LABEL_RE.match(t)]
         elif _MAJOR_LABEL_RE.match(title):
             self.section_no = None
         self._push_heading(depth, f"{number} {title}" if number else title)

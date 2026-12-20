@@ -1,0 +1,54 @@
+"""Offline tests for Phase 2 helpers (no models, no network)."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from answer import citation_tag, resolve_citations
+from index import bm25_tokens, clean_text
+from retrieve import _chroma_where, _matches
+
+STUDY = {"chunk_id": "final-fr-ch2#0003", "doc_id": "final-fr-ch2", "level": "CA Final",
+         "subject": "Financial Reporting", "part": None, "chapter": "13", "unit": "2",
+         "doc_type": "study_material", "exam_session": None, "framework": "Ind AS",
+         "para_no": "5.5", "labels": [], "page_start": 31,
+         "heading_path": ["5 ELEMENTS", "5.5 DEFINITION OF EQUITY"],
+         "text": "Gross | Margin | (₹) | 65,34,000\nEquity is the residual interest."}
+QA = {**STUDY, "chunk_id": "inter-sa#0010", "level": "CA Inter", "subject": "Section A Taxation",
+      "chapter": None, "unit": None, "doc_type": "suggested_answer", "exam_session": "May 24",
+      "para_no": "Question 3", "labels": ["Question 3"], "framework": None}
+
+
+def test_clean_text_drops_pipes_and_keeps_breadcrumb():
+    t = clean_text(STUDY)
+    assert "|" not in t
+    assert "gross margin" in " ".join(bm25_tokens(t))
+    assert t.startswith("5 ELEMENTS > 5.5 DEFINITION OF EQUITY")
+
+
+def test_citation_tags():
+    assert citation_tag(STUDY) == "[Final / Financial Reporting / Ch 13-U2 / para 5.5]"
+    assert citation_tag(QA) == "[Inter / Section A Taxation / Suggested Answers May 24 / Question 3]"
+
+
+def test_resolve_citations_maps_numbers_to_chunks():
+    text, cites = resolve_citations("Equity is residual [1]. Tax rate is 30% [2][9].", [STUDY, QA])
+    assert "[Final / Financial Reporting / Ch 13-U2 / para 5.5]" in text
+    assert "[9]" in text                       # out of range: left as is
+    assert [c["chunk_id"] for c in cites] == ["final-fr-ch2#0003", "inter-sa#0010"]
+
+
+def test_filters():
+    assert _matches(STUDY, {"level": "CA Final", "framework": "Ind AS", "subject": None})
+    assert not _matches(STUDY, {"framework": "AS"})
+    assert _matches(STUDY, {"subject": ["Financial Reporting", "Advanced Accounting"]})
+    assert _chroma_where({"level": "CA Final", "subject": None}) == {"level": "CA Final"}
+    assert _chroma_where({"level": "CA Final", "subject": ["A", "B"]}) == {
+        "$and": [{"level": "CA Final"}, {"subject": {"$in": ["A", "B"]}}]}
+    assert _chroma_where({}) is None
+
+
+def test_normalize_citation_marks():
+    from answer import normalize_citation_marks
+    assert normalize_citation_marks("Variable【3】 | Fixed【2†L4-L9】 and [1, 4].") == \
+        "Variable[3] | Fixed[2] and [1][4]."

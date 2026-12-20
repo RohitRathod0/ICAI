@@ -127,3 +127,10 @@ def test_orphan_section_number_joins_caps_heading():
     chunks = _doc(["1.1 INTRODUCTION"] + pad + ["1.2", "OBJECTIVES OF AS 21",
                    "Text about the objectives."] + pad)
     assert "1.2 OBJECTIVES OF AS 21" in chunks[0]["text"]
+
+
+def test_numbered_section_drops_major_label_from_path():
+    lines = ["UNIT 4: ACCOUNTING STANDARD 16", "LEARNING OUTCOMES", "Understand.",
+             "4.7 GENERAL BORROWINGS", "Text."]
+    segs = chunk.Segmenter("d").feed([(l, 1) for l in lines])
+    assert segs[-1].heading_path == ["UNIT 4: ACCOUNTING STANDARD 16", "4.7 GENERAL BORROWINGS"]

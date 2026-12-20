@@ -1,0 +1,248 @@
+"""Phase 3 - Evaluation harness: one command runs every eval question and writes
+per-type metrics to a CSV (PRD "Evaluation").
+
+Metrics per question type (single-doc, cross-doc, multi-hop, numerical) and overall:
+  recall@k            share of gold source chapters that appear among the retrieved chunks
+  all_gold_hit        share of questions where every gold chapter was retrieved
+  correctness         LLM judge vs the official answer: 0 / 0.5 / 1
+  citation_precision  share of (claim, cited chunk) pairs where the chunk supports the claim
+  tokens, seconds     system cost and latency per question (judge calls excluded)
+
+The Q&A collection is never loaded, so the official answers cannot leak into retrieval.
+The judge model is fixed (config.JUDGE_MODEL) so scores stay comparable across runs.
+
+Usage:
+    python eval.py --system baseline                 # -> data/eval/runs/baseline-<time>/
+    python eval.py --system baseline --limit 3       # smoke test
+    python eval.py --system baseline --reviewed-only # only hand-reviewed questions
+    python eval.py --rescore data/eval/runs/<run>    # recompute recall after editing gold_docs
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+import time
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+
+import config
+import llm
+from eval_set import CATALOG, EVAL_DIR, EVAL_SET
+
+RUNS_DIR = EVAL_DIR / "runs"
+TYPES = ("single-doc", "cross-doc", "multi-hop", "numerical")
+
+JUDGE_CORRECTNESS = """You grade answers to ICAI CA exam questions against the official answer.
+Score 1 if the candidate reaches the same conclusion and covers the key points / final figures of the official answer.
+Score 0.5 if it is partly right: correct approach or conclusion but missing key points, or a numerical answer with the right method but a wrong final figure.
+Score 0 if it is wrong, mostly missing, or says it cannot answer.
+Ignore citation tags and formatting. Return JSON: {"score": 0 | 0.5 | 1, "reason": "<one sentence>"}"""
+
+JUDGE_CITATIONS = """You check citations in an answer. For each numbered claim, decide whether the cited source text supports the claim (the claim follows from the source, possibly together with other cited sources for that same claim).
+Return JSON: {"verdicts": [{"claim": <claim number>, "source": <source number>, "supported": true | false}, ...]} with one entry per (claim, source) pair listed."""
+
+
+# --------------------------------------------------------------------------
+# systems under test
+# --------------------------------------------------------------------------
+def make_system(name: str):
+    from retrieve import Retriever
+
+    retriever = Retriever(("study",))           # never the Q&A collection
+    if name == "baseline":
+        from answer import answer
+
+        return (lambda q: answer(q, None, config.FINAL_K, retriever)), retriever
+    if name == "agent":
+        from agent import run as agent_run      # Phase 4+
+
+        return (lambda q: agent_run(q, retriever)), retriever
+    raise ValueError(name)
+
+
+# --------------------------------------------------------------------------
+# metrics
+# --------------------------------------------------------------------------
+def chapter_key(meta: dict) -> tuple:
+    return (meta["level"], meta["subject"], meta.get("part") or "", str(meta["chapter"]))
+
+
+def retrieval_recall(gold_docs: list[str], retrieved: list[str], catalog: dict,
+                     chunks_meta: dict) -> tuple[float, bool]:
+    gold = {chapter_key(catalog[d]) for d in gold_docs if d in catalog}
+    got = {chapter_key(chunks_meta[c]) for c in retrieved if c in chunks_meta}
+    if not gold:
+        return 0.0, False
+    hit = len(gold & got)
+    return hit / len(gold), hit == len(gold)
+
+
+def judge_correctness(item: dict, answer_text: str) -> dict:
+    user = (f"Question:\n{item['question'][:4000]}\n\nOfficial answer:\n{item['official_answer'][:5000]}"
+            f"\n\nCandidate answer:\n{answer_text[:6000]}")
+    resp = llm.chat([{"role": "system", "content": JUDGE_CORRECTNESS}, {"role": "user", "content": user}],
+                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort="low", max_tokens=1000)
+    out = json.loads(resp["text"])
+    score = float(out.get("score", 0))
+    return {"score": score if score in (0.0, 0.5, 1.0) else 0.0, "reason": out.get("reason", "")}
+
+
+_CLAIM_RE = re.compile(r"[^.\n!?]*?(?:\[\d{1,2}\])+[^\[\n]*?(?=[.\n!?]|$)")
+
+
+def citation_pairs(raw_answer: str) -> list[tuple[str, list[int]]]:
+    """Split the raw answer (with [n] markers) into claims and the sources each cites."""
+    claims = []
+    for sent in re.split(r"(?<=[.!?])\s+|\n+", raw_answer):
+        nums = [int(n) for n in re.findall(r"\[(\d{1,2})\]", sent)]
+        text = re.sub(r"\[\d{1,2}\]", "", sent).strip()
+        if nums and len(text) > 15:
+            claims.append((text, sorted(set(nums))))
+    return claims
+
+
+def judge_citations(raw_answer: str, sources: list[dict]) -> dict:
+    claims = citation_pairs(raw_answer)
+    claims = [(t, [n for n in ns if 1 <= n <= len(sources)]) for t, ns in claims]
+    claims = [(t, ns) for t, ns in claims if ns]
+    if not claims:
+        return {"pairs": 0, "supported": 0, "precision": None}
+    used = sorted({n for _, ns in claims for n in ns})
+    src_txt = "\n\n".join(f"Source [{n}]:\n{sources[n - 1]['text'][:3500]}" for n in used)
+    claim_txt = "\n".join(f"Claim {i}: {t}  (cites: {', '.join(map(str, ns))})"
+                          for i, (t, ns) in enumerate(claims, 1))
+    resp = llm.chat([{"role": "system", "content": JUDGE_CITATIONS},
+                     {"role": "user", "content": f"{src_txt}\n\n===\n\n{claim_txt}"}],
+                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort="low", max_tokens=3000)
+    verdicts = json.loads(resp["text"]).get("verdicts", [])
+    expected = {(i, n) for i, (_, ns) in enumerate(claims, 1) for n in ns}
+    got = {(int(v["claim"]), int(v["source"])): bool(v.get("supported"))
+           for v in verdicts if isinstance(v, dict) and "claim" in v and "source" in v}
+    supported = sum(1 for p in expected if got.get(p, False))
+    return {"pairs": len(expected), "supported": supported, "precision": supported / len(expected)}
+
+
+# --------------------------------------------------------------------------
+# runner
+# --------------------------------------------------------------------------
+def summarize(rows: list[dict]) -> list[dict]:
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r["type"]].append(r)
+        groups["overall"].append(r)
+    out = []
+    for t in (*TYPES, "overall"):
+        rs = groups.get(t, [])
+        if not rs:
+            continue
+        cites = [r for r in rs if r["citation_pairs"]]
+        out.append({
+            "type": t, "n": len(rs),
+            "recall_at_k": round(sum(r["recall"] for r in rs) / len(rs), 3),
+            "all_gold_hit": round(sum(r["all_gold_hit"] for r in rs) / len(rs), 3),
+            "correctness": round(sum(r["correctness"] for r in rs) / len(rs), 3),
+            "citation_precision": round(sum(r["citation_supported"] for r in cites)
+                                        / max(1, sum(r["citation_pairs"] for r in cites)), 3),
+            "tokens_per_q": round(sum(r["tokens"] for r in rs) / len(rs)),
+            "seconds_per_q": round(sum(r["seconds"] for r in rs) / len(rs), 1),
+        })
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--system", default="baseline", choices=["baseline", "agent"])
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--reviewed-only", action="store_true")
+    ap.add_argument("--name", help="run folder name (default: <system>-<timestamp>)")
+    ap.add_argument("--rescore", help="run folder: recompute recall with the current gold, no LLM calls")
+    args = ap.parse_args()
+    if args.rescore:
+        rescore(Path(args.rescore))
+        return
+
+    items = [json.loads(l) for l in EVAL_SET.open(encoding="utf-8")]
+    if args.reviewed_only:
+        items = [i for i in items if i.get("reviewed")]
+    items = items[: args.limit] if args.limit else items
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    run_dir = RUNS_DIR / (args.name or f"{args.system}-{datetime.now():%Y%m%d-%H%M}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    unreviewed = sum(not i.get("reviewed") for i in items)
+    print(f"{len(items)} questions ({unreviewed} with unreviewed gold) -> {run_dir}")
+
+    system, retriever = make_system(args.system)
+    chunks_meta = retriever.chunks           # reuse: no second copy of the chunk data
+    rows = []
+    with (run_dir / "results.jsonl").open("w", encoding="utf-8") as f:
+        for n, item in enumerate(items, 1):
+            t0 = time.time()
+            res = system(item["question"])
+            sources = [chunks_meta[c] for c in res["retrieved"]]
+            recall, all_hit = retrieval_recall(item["gold_docs"], res["retrieved"], catalog, chunks_meta)
+            corr = judge_correctness(item, res["answer"])
+            cit = judge_citations(res["raw_answer"], res.get("sources") or sources)
+            row = {
+                "qid": item["qid"], "type": item["type"], "id": item["id"],
+                "reviewed": item.get("reviewed", False),
+                "recall": recall, "all_gold_hit": all_hit,
+                "correctness": corr["score"], "correctness_reason": corr["reason"],
+                "citation_pairs": cit["pairs"], "citation_supported": cit["supported"],
+                "tokens": res["tokens"], "seconds": res["seconds"],
+                "retrieved": res["retrieved"], "gold_docs": item["gold_docs"],
+                "answer": res["answer"], "trace": res.get("trace"),
+            }
+            rows.append(row)
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            f.flush()
+            print(f"[{n}/{len(items)}] {item['qid']} {item['type']:10s} recall {recall:.2f} "
+                  f"correct {corr['score']} cites {cit['supported']}/{cit['pairs']} "
+                  f"({res['seconds']}s, {time.time() - t0:.0f}s with judge)")
+
+    write_metrics(run_dir, rows)
+    (run_dir / "config.json").write_text(json.dumps({
+        "system": args.system, "llm": config.LLM_MODEL, "judge": config.JUDGE_MODEL,
+        "embed": config.EMBED_MODEL, "rerank": config.RERANK_MODEL, "k": config.FINAL_K,
+        "rerank_max_length": config.RERANK_MAX_LENGTH, "questions": len(items),
+        "unreviewed_gold": unreviewed}, indent=2), encoding="utf-8")
+
+
+def write_metrics(run_dir: Path, rows: list[dict]) -> list[dict]:
+    summary = summarize(rows)
+    with (run_dir / "metrics.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(summary[0]))
+        w.writeheader()
+        w.writerows(summary)
+    print(f"\nmetrics -> {run_dir / 'metrics.csv'}")
+    for s in summary:
+        print("  " + "  ".join(f"{k}={v}" for k, v in s.items()))
+    return summary
+
+
+def rescore(run_dir: Path) -> None:
+    """Recompute retrieval recall from saved results using the current gold_docs and types."""
+    gold = {i["qid"]: i for i in (json.loads(l) for l in EVAL_SET.open(encoding="utf-8"))}
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    chunks_meta = {c["chunk_id"]: c for c in _load_chunk_meta()}
+    rows = [json.loads(l) for l in (run_dir / "results.jsonl").open(encoding="utf-8")]
+    for r in rows:
+        item = gold[r["qid"]]
+        r["type"], r["gold_docs"], r["reviewed"] = item["type"], item["gold_docs"], item.get("reviewed", False)
+        r["recall"], r["all_gold_hit"] = retrieval_recall(item["gold_docs"], r["retrieved"], catalog, chunks_meta)
+    with (run_dir / "results.jsonl").open("w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(f"rescored {len(rows)} questions ({sum(r['reviewed'] for r in rows)} with reviewed gold)")
+    write_metrics(run_dir, rows)
+
+
+def _load_chunk_meta() -> list[dict]:
+    with config.CHUNKS_PATH.open(encoding="utf-8") as f:
+        return [json.loads(l) for l in f]
+
+
+if __name__ == "__main__":
+    main()

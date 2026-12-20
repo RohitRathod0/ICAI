@@ -39,6 +39,44 @@ SUBJECT_FRAMEWORK = {
     ("CA Inter", "Advanced Accounting"): "AS",
 }
 
+# --- Indexing / retrieval ----------------------------------------------------
+INDEX_DIR = DATA_DIR / "index"
+CHROMA_DIR = INDEX_DIR / "chroma"
+MODELS_DIR = DATA_DIR / "models"
+EMBED_MODEL_HUB = "BAAI/bge-m3"
+RERANK_MODEL_HUB = "BAAI/bge-reranker-v2-m3"
+EMBED_MODEL_LOCAL = MODELS_DIR / "bge-m3-fp16"              # written by `python models.py export`
+RERANK_MODEL_LOCAL = MODELS_DIR / "bge-reranker-v2-m3-fp16"
+EMBED_MODEL = os.environ.get("EMBED_MODEL") or (
+    str(EMBED_MODEL_LOCAL) if EMBED_MODEL_LOCAL.exists() else EMBED_MODEL_HUB)
+EMBED_MAX_SEQ = 2048            # bge-m3 allows 8192; chunks stay under ~1,600 tokens
+RERANK_MODEL = os.environ.get("RERANK_MODEL") or (
+    str(RERANK_MODEL_LOCAL) if RERANK_MODEL_LOCAL.exists() else RERANK_MODEL_HUB)
+RERANK_MAX_LENGTH = 1024        # chunks reach ~1,500 tokens; 512 would cut off their lower half
+# Study material and the Q&A docs (suggested answers, MTPs) live in separate collections
+# so the Q&A docs, which are the eval set, can be left out at eval time.
+COLLECTIONS = {
+    "study": ("study_material",),
+    "qa": ("suggested_answer", "mtp"),
+}
+SPARSE_TOP_N = 50
+DENSE_TOP_N = 50
+RRF_K = 60
+RERANK_TOP_N = 40               # fused candidates sent to the cross-encoder
+MAX_PER_DOC = 3                 # diversity: at most 3 chunks per doc_id in the final top-k
+FINAL_K = 8
+
+# --- LLM (Groq, OpenAI-compatible) -------------------------------------------
+try:
+    from dotenv import load_dotenv
+    load_dotenv(PROJECT_DIR / ".env")
+except ImportError:
+    pass
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+LLM_API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")
+LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")       # planner + answer
+JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "openai/gpt-oss-20b")    # fixed across all eval runs
+
 # --- Chunking --------------------------------------------------------------
 TOKENIZER = "cl100k_base"
 CHUNK_MIN_TOKENS = 300
