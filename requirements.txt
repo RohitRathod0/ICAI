@@ -1,0 +1,5 @@
+pymupdf>=1.24
+pytesseract>=0.3.10
+pillow>=10
+tiktoken>=0.7
+pytest>=8
