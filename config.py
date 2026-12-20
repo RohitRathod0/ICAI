@@ -76,6 +76,11 @@ LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")       # planner + answer
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "openai/gpt-oss-20b")    # fixed across all eval runs
+# One reasoning effort for every phase (baseline answer, planner, sufficiency check, final
+# answer), so phase-to-phase gains are not partly an effort change. eval.py records it and
+# refuses to resume a run under a different value.
+REASONING_EFFORT = "medium"
+JUDGE_REASONING_EFFORT = "low"
 
 # --- Chunking --------------------------------------------------------------
 TOKENIZER = "cl100k_base"

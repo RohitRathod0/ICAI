@@ -20,7 +20,7 @@ def client():
 
 
 def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = False,
-         reasoning_effort: str = "medium", max_tokens: int = 4096, retries: int = 6) -> dict:
+         reasoning_effort: str = config.REASONING_EFFORT, max_tokens: int = 4096, retries: int = 6) -> dict:
     """Return {"text", "prompt_tokens", "completion_tokens", "seconds", "model"}."""
     kwargs = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
     if model.startswith("openai/gpt-oss"):
@@ -33,15 +33,18 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
             resp = client().chat.completions.create(**kwargs)
             break
         except Exception as exc:  # rate limits / transient errors: back off and retry
-            if attempt == retries - 1:
+            status = getattr(exc, "status_code", None)
+            if attempt == retries - 1 or status == 413:   # 413: request over the token limit
                 raise
             # Rate limits: honour Retry-After when the server sends it, else back off.
             headers = getattr(getattr(exc, "response", None), "headers", None) or {}
             try:
-                wait = min(90.0, float(headers.get("retry-after", 0))) or 10.0 * 2 ** attempt
+                retry_after = float(headers.get("retry-after", 0))
             except ValueError:
-                wait = 10.0 * 2 ** attempt
-            wait = min(wait, 90.0)
+                retry_after = 0.0
+            if retry_after > 120:                         # daily cap: waiting won't help
+                raise
+            wait = min(retry_after or 10.0 * 2 ** attempt, 90.0)
             print(f"[llm] {type(exc).__name__}: retrying in {wait}s")
             time.sleep(wait)
     usage = resp.usage

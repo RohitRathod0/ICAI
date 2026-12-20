@@ -84,7 +84,7 @@ def judge_correctness(item: dict, answer_text: str) -> dict:
     user = (f"Question:\n{item['question'][:4000]}\n\nOfficial answer:\n{item['official_answer'][:5000]}"
             f"\n\nCandidate answer:\n{answer_text[:6000]}")
     resp = llm.chat([{"role": "system", "content": JUDGE_CORRECTNESS}, {"role": "user", "content": user}],
-                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort="low", max_tokens=1000)
+                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=1000)
     out = json.loads(resp["text"])
     score = float(out.get("score", 0))
     return {"score": score if score in (0.0, 0.5, 1.0) else 0.0, "reason": out.get("reason", "")}
@@ -104,6 +104,22 @@ def citation_pairs(raw_answer: str) -> list[tuple[str, list[int]]]:
     return claims
 
 
+def parse_verdicts(verdicts) -> dict[tuple[int, int], bool]:
+    """(claim, source) -> supported. Tolerates "source": [1, 2] and numbers given as strings."""
+    def ints(x):
+        vals = x if isinstance(x, list) else [x]
+        return [int(m) for v in vals for m in re.findall(r"\d+", str(v))]
+
+    got: dict[tuple[int, int], bool] = {}
+    for v in verdicts if isinstance(verdicts, list) else []:
+        if not isinstance(v, dict) or "claim" not in v or "source" not in v:
+            continue
+        for c in ints(v["claim"]):
+            for s in ints(v["source"]):
+                got[(c, s)] = bool(v.get("supported"))
+    return got
+
+
 def judge_citations(raw_answer: str, sources: list[dict]) -> dict:
     claims = citation_pairs(raw_answer)
     claims = [(t, [n for n in ns if 1 <= n <= len(sources)]) for t, ns in claims]
@@ -116,11 +132,10 @@ def judge_citations(raw_answer: str, sources: list[dict]) -> dict:
                           for i, (t, ns) in enumerate(claims, 1))
     resp = llm.chat([{"role": "system", "content": JUDGE_CITATIONS},
                      {"role": "user", "content": f"{src_txt}\n\n===\n\n{claim_txt}"}],
-                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort="low", max_tokens=3000)
+                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=3000)
     verdicts = json.loads(resp["text"]).get("verdicts", [])
     expected = {(i, n) for i, (_, ns) in enumerate(claims, 1) for n in ns}
-    got = {(int(v["claim"]), int(v["source"])): bool(v.get("supported"))
-           for v in verdicts if isinstance(v, dict) and "claim" in v and "source" in v}
+    got = parse_verdicts(verdicts)
     supported = sum(1 for p in expected if got.get(p, False))
     return {"pairs": len(expected), "supported": supported, "precision": supported / len(expected)}
 
@@ -129,27 +144,38 @@ def judge_citations(raw_answer: str, sources: list[dict]) -> dict:
 # runner
 # --------------------------------------------------------------------------
 def summarize(rows: list[dict]) -> list[dict]:
-    groups = defaultdict(list)
-    for r in rows:
-        groups[r["type"]].append(r)
-        groups["overall"].append(r)
+    """Per-type and overall metrics, for all questions and excluding Act-mismatch ones."""
     out = []
-    for t in (*TYPES, "overall"):
-        rs = groups.get(t, [])
-        if not rs:
-            continue
-        cites = [r for r in rs if r["citation_pairs"]]
-        out.append({
-            "type": t, "n": len(rs),
-            "recall_at_k": round(sum(r["recall"] for r in rs) / len(rs), 3),
-            "all_gold_hit": round(sum(r["all_gold_hit"] for r in rs) / len(rs), 3),
-            "correctness": round(sum(r["correctness"] for r in rs) / len(rs), 3),
-            "citation_precision": round(sum(r["citation_supported"] for r in cites)
-                                        / max(1, sum(r["citation_pairs"] for r in cites)), 3),
-            "tokens_per_q": round(sum(r["tokens"] for r in rs) / len(rs)),
-            "seconds_per_q": round(sum(r["seconds"] for r in rs) / len(rs), 1),
-        })
+    for subset, keep in (("all", lambda r: True),
+                         ("excl_act_mismatch", lambda r: not r.get("act_mismatch"))):
+        groups = defaultdict(list)
+        for r in filter(keep, rows):
+            groups[r["type"]].append(r)
+            groups["overall"].append(r)
+        for t in (*TYPES, "overall"):
+            rs = groups.get(t, [])
+            if not rs:
+                continue
+            cites = [r for r in rs if r["citation_pairs"]]
+            out.append({
+                "subset": subset, "type": t, "n": len(rs),
+                "recall_at_k": round(sum(r["recall"] for r in rs) / len(rs), 3),
+                "all_gold_hit": round(sum(r["all_gold_hit"] for r in rs) / len(rs), 3),
+                "correctness": round(sum(r["correctness"] for r in rs) / len(rs), 3),
+                "citation_precision": round(sum(r["citation_supported"] for r in cites)
+                                            / max(1, sum(r["citation_pairs"] for r in cites)), 3),
+                "tokens_per_q": round(sum(r["tokens"] for r in rs) / len(rs)),
+                "seconds_per_q": round(sum(r["seconds"] for r in rs) / len(rs), 1),
+            })
     return out
+
+
+def run_config(system: str) -> dict:
+    """Settings that must not change within a run (checked when a run is resumed)."""
+    return {"system": system, "llm": config.LLM_MODEL, "reasoning_effort": config.REASONING_EFFORT,
+            "judge": config.JUDGE_MODEL, "judge_reasoning_effort": config.JUDGE_REASONING_EFFORT,
+            "embed": config.EMBED_MODEL_HUB, "rerank": config.RERANK_MODEL_HUB, "k": config.FINAL_K,
+            "rerank_max_length": config.RERANK_MAX_LENGTH}
 
 
 def main() -> None:
@@ -157,7 +183,8 @@ def main() -> None:
     ap.add_argument("--system", default="baseline", choices=["baseline", "agent"])
     ap.add_argument("--limit", type=int)
     ap.add_argument("--reviewed-only", action="store_true")
-    ap.add_argument("--name", help="run folder name (default: <system>-<timestamp>)")
+    ap.add_argument("--name", help="run folder name (default: <system>-<timestamp>); "
+                                   "an existing folder is resumed")
     ap.add_argument("--rescore", help="run folder: recompute recall with the current gold, no LLM calls")
     args = ap.parse_args()
     if args.rescore:
@@ -171,43 +198,66 @@ def main() -> None:
     catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
     run_dir = RUNS_DIR / (args.name or f"{args.system}-{datetime.now():%Y%m%d-%H%M}")
     run_dir.mkdir(parents=True, exist_ok=True)
+
+    # Checkpointing: results.jsonl is appended one question at a time; a rerun with the
+    # same --name skips finished questions, but only if the run settings are unchanged.
+    cfg_path, results_path = run_dir / "config.json", run_dir / "results.jsonl"
+    cfg = run_config(args.system)
+    if cfg_path.exists():
+        saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+        changed = {k: (saved.get(k), v) for k, v in cfg.items() if saved.get(k) != v}
+        if changed:
+            raise SystemExit(f"Refusing to resume {run_dir}: settings changed {changed}. "
+                             f"Use a new --name.")
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    rows = [json.loads(l) for l in results_path.open(encoding="utf-8")] if results_path.exists() else []
+    done = {r["qid"] for r in rows}
+    todo = [i for i in items if i["qid"] not in done]
     unreviewed = sum(not i.get("reviewed") for i in items)
-    print(f"{len(items)} questions ({unreviewed} with unreviewed gold) -> {run_dir}")
+    print(f"{len(items)} questions ({unreviewed} with unreviewed gold, "
+          f"{sum(bool(i.get('act_mismatch')) for i in items)} Act-mismatch); "
+          f"{len(done)} already done, {len(todo)} to run -> {run_dir}")
 
-    system, retriever = make_system(args.system)
-    chunks_meta = retriever.chunks           # reuse: no second copy of the chunk data
-    rows = []
-    with (run_dir / "results.jsonl").open("w", encoding="utf-8") as f:
-        for n, item in enumerate(items, 1):
-            t0 = time.time()
-            res = system(item["question"])
-            sources = [chunks_meta[c] for c in res["retrieved"]]
-            recall, all_hit = retrieval_recall(item["gold_docs"], res["retrieved"], catalog, chunks_meta)
-            corr = judge_correctness(item, res["answer"])
-            cit = judge_citations(res["raw_answer"], res.get("sources") or sources)
-            row = {
-                "qid": item["qid"], "type": item["type"], "id": item["id"],
-                "reviewed": item.get("reviewed", False),
-                "recall": recall, "all_gold_hit": all_hit,
-                "correctness": corr["score"], "correctness_reason": corr["reason"],
-                "citation_pairs": cit["pairs"], "citation_supported": cit["supported"],
-                "tokens": res["tokens"], "seconds": res["seconds"],
-                "retrieved": res["retrieved"], "gold_docs": item["gold_docs"],
-                "answer": res["answer"], "trace": res.get("trace"),
-            }
-            rows.append(row)
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-            f.flush()
-            print(f"[{n}/{len(items)}] {item['qid']} {item['type']:10s} recall {recall:.2f} "
-                  f"correct {corr['score']} cites {cit['supported']}/{cit['pairs']} "
-                  f"({res['seconds']}s, {time.time() - t0:.0f}s with judge)")
+    if todo:
+        system, retriever = make_system(args.system)
+        chunks_meta = retriever.chunks           # reuse: no second copy of the chunk data
+        with results_path.open("a", encoding="utf-8") as f:
+            for n, item in enumerate(todo, len(done) + 1):
+                t0 = time.time()
+                try:
+                    res = system(item["question"])
+                    sources = [chunks_meta[c] for c in res["retrieved"]]
+                    recall, all_hit = retrieval_recall(item["gold_docs"], res["retrieved"],
+                                                       catalog, chunks_meta)
+                    corr = judge_correctness(item, res["answer"])
+                    cit = judge_citations(res["raw_answer"], res.get("sources") or sources)
+                except Exception as exc:     # e.g. daily request limit: stop, resume later
+                    print(f"\n[stopped] {item['qid']}: {type(exc).__name__}: {str(exc)[:300]}\n"
+                          f"{len(rows)} questions saved. Resume with: "
+                          f"python eval.py --system {args.system} --name {run_dir.name}")
+                    break
+                row = {
+                    "qid": item["qid"], "type": item["type"], "id": item["id"],
+                    "reviewed": item.get("reviewed", False),
+                    "act_mismatch": bool(item.get("act_mismatch")),
+                    "recall": recall, "all_gold_hit": all_hit,
+                    "correctness": corr["score"], "correctness_reason": corr["reason"],
+                    "citation_pairs": cit["pairs"], "citation_supported": cit["supported"],
+                    "tokens": res["tokens"], "seconds": res["seconds"],
+                    "retrieved": res["retrieved"], "gold_docs": item["gold_docs"],
+                    "answer": res["answer"], "trace": res.get("trace"),
+                }
+                rows.append(row)
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                f.flush()
+                print(f"[{n}/{len(items)}] {item['qid']} {item['type']:10s} recall {recall:.2f} "
+                      f"correct {corr['score']} cites {cit['supported']}/{cit['pairs']} "
+                      f"({res['seconds']}s, {time.time() - t0:.0f}s with judge)")
 
-    write_metrics(run_dir, rows)
-    (run_dir / "config.json").write_text(json.dumps({
-        "system": args.system, "llm": config.LLM_MODEL, "judge": config.JUDGE_MODEL,
-        "embed": config.EMBED_MODEL, "rerank": config.RERANK_MODEL, "k": config.FINAL_K,
-        "rerank_max_length": config.RERANK_MAX_LENGTH, "questions": len(items),
-        "unreviewed_gold": unreviewed}, indent=2), encoding="utf-8")
+    if rows:
+        write_metrics(run_dir, rows)
+    if len(rows) < len(items):
+        print(f"incomplete: {len(rows)}/{len(items)} questions")
 
 
 def write_metrics(run_dir: Path, rows: list[dict]) -> list[dict]:
@@ -223,7 +273,7 @@ def write_metrics(run_dir: Path, rows: list[dict]) -> list[dict]:
 
 
 def rescore(run_dir: Path) -> None:
-    """Recompute retrieval recall from saved results using the current gold_docs and types."""
+    """Recompute retrieval recall from saved results using the current gold_docs and tags."""
     gold = {i["qid"]: i for i in (json.loads(l) for l in EVAL_SET.open(encoding="utf-8"))}
     catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
     chunks_meta = {c["chunk_id"]: c for c in _load_chunk_meta()}
@@ -231,6 +281,7 @@ def rescore(run_dir: Path) -> None:
     for r in rows:
         item = gold[r["qid"]]
         r["type"], r["gold_docs"], r["reviewed"] = item["type"], item["gold_docs"], item.get("reviewed", False)
+        r["act_mismatch"] = bool(item.get("act_mismatch"))
         r["recall"], r["all_gold_hit"] = retrieval_recall(item["gold_docs"], r["retrieved"], catalog, chunks_meta)
     with (run_dir / "results.jsonl").open("w", encoding="utf-8") as f:
         for r in rows:

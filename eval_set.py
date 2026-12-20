@@ -85,6 +85,9 @@ def extract() -> list[dict]:
                 qs, ans = _split_subparts(state["qlines"]), _split_subparts(state["alines"])
                 for sub in sorted(set(qs) | set(ans)) or [""]:
                     q, a = qs.get(sub) or qs.get(""), ans.get(sub) or ans.get("")
+                    # A shared scenario before "(a)" belongs to every sub-part.
+                    if sub and qs.get("") and qs.get(sub):
+                        q = f"{qs['']}\n{qs[sub]}"
                     if not q or not a or len(a.split()) < 20:
                         continue
                     marks = _MARKS_RE.search(q)
@@ -149,16 +152,49 @@ def extract() -> list[dict]:
 # --------------------------------------------------------------------------
 # propose
 # --------------------------------------------------------------------------
+_TITLE_SKIP_RE = re.compile(r"^(C\s*H\s*A\s*P\s*T\s*E\s*R|[\d.\s]+)$", re.I)
+_TITLE_STOP_RE = re.compile(r"^(learning outcomes|chapter overview|the section numbers|after studying)", re.I)
+
+
+def page_one_title(text: str) -> str | None:
+    """Chapter title = leading caps lines of page 1, after "CHAPTER" and the number."""
+    from chunk import is_caps_heading
+
+    parts = []
+    for raw in text.splitlines():
+        s = re.sub(r"\s+", " ", raw).strip()
+        if not s or _TITLE_SKIP_RE.match(s):
+            continue
+        if _TITLE_STOP_RE.match(s) or not is_caps_heading(s.rstrip(",&")):
+            if parts:
+                break
+            continue            # stray glyphs before the title ("f 14", "IT")
+        parts.append(s)
+    title = " ".join(parts)
+    m = re.search(r"\bUNIT\s*[-–]?\s*\w+\s*[:–-]\s*", title)
+    title = title[m.end():] if m else title              # drop "ADVANCED ACCOUNTING UNIT 2:"
+    title = re.sub(r"^C\s*H\s*A\s*P\s*T\s*E\s*R\s*", "", title).strip(" :")
+    return title[:110] or None
+
+
 def build_catalog() -> dict[str, dict]:
     """doc_id -> {level, subject, part, chapter, unit, title} for study material."""
+    first_page: dict[str, str] = {}
+    with config.PAGES_PATH.open(encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            if r["doc_type"] == "study_material" and r["page"] == 1:
+                first_page[r["doc_id"]] = r["text"]
     cat: dict[str, dict] = {}
     with config.CHUNKS_PATH.open(encoding="utf-8") as f:
         for line in f:
             c = json.loads(line)
             if c["doc_type"] != "study_material" or c["doc_id"] in cat:
                 continue
-            title = next((h for h in c["heading_path"] if len(h) > 12), None) or c["text"][:80]
-            title = re.sub(r"^(CHAPTER|UNIT\s*\d*)\s*", "", title).strip()[:110]
+            title = page_one_title(first_page.get(c["doc_id"], ""))
+            if not title:   # fall back to the first long breadcrumb entry
+                title = next((h for h in c["heading_path"] if len(h) > 12), None) or c["text"][:80]
+                title = re.sub(r"^(CHAP\s*TER|UNIT\s*\d*)\s*", "", title).strip()[:110]
             cat[c["doc_id"]] = {k: c[k] for k in ("level", "subject", "part", "chapter", "unit")}
             cat[c["doc_id"]]["title"] = title
     CATALOG.write_text(json.dumps(cat, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -166,6 +202,13 @@ def build_catalog() -> dict[str, dict]:
 
 
 _REF_RE = re.compile(r"\b(Ind AS|AS|SA|SQC|SRE|SAE|SRS)\s?\d{1,4}\b|\bsection\s+\d+[A-Z]*|\bschedule\s+[IVX]+\b", re.I)
+
+
+def act_mismatch(it: dict) -> bool:
+    """Income-tax Q&A (all sessions, May 24 to May 26) is on the Income-tax Act, 1961; the
+    Inter study material is on the Income-tax Act, 2025 (new section numbers, "tax year").
+    Tagged so metrics can be reported with and without these questions."""
+    return it["subject"] == "Section A Taxation"
 
 
 def heuristic_type(it: dict) -> str:
@@ -243,7 +286,7 @@ def propose(seed: int) -> None:
             continue
         proposed.append({**it, "type": out.get("type"), "heuristic_type": heuristic_type(it),
                          "gold_docs": gold, "gold_reason": out.get("reason", ""),
-                         "reviewed": False})
+                         "act_mismatch": act_mismatch(it), "reviewed": False})
         print(f"  [{n}/{len(shortlist)}] {out.get('type'):10s} {it['id']}  -> {gold}")
 
     # Final pick per LLM type, spread over subjects.

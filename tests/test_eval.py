@@ -39,3 +39,21 @@ def test_summarize_per_type():
     s = {r["type"]: r for r in summarize(rows)}
     assert s["numerical"]["citation_precision"] == 0.75
     assert s["overall"]["n"] == 2 and s["overall"]["recall_at_k"] == 0.75
+
+
+def test_summarize_reports_with_and_without_act_mismatch():
+    base = {"recall": 1.0, "all_gold_hit": True, "citation_pairs": 1, "citation_supported": 1,
+            "tokens": 10, "seconds": 1.0, "type": "single-doc"}
+    rows = [{**base, "correctness": 1.0, "act_mismatch": False},
+            {**base, "correctness": 0.0, "act_mismatch": True}]
+    s = {(r["subset"], r["type"]): r for r in summarize(rows)}
+    assert s[("all", "overall")]["correctness"] == 0.5
+    assert s[("excl_act_mismatch", "overall")]["correctness"] == 1.0
+    assert s[("excl_act_mismatch", "overall")]["n"] == 1
+
+
+def test_parse_verdicts_tolerates_lists_and_strings():
+    from eval import parse_verdicts
+    got = parse_verdicts([{"claim": 1, "source": [1, 2], "supported": True},
+                          {"claim": "2", "source": "3", "supported": False}, "junk"])
+    assert got == {(1, 1): True, (1, 2): True, (2, 3): False}

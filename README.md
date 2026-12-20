@@ -7,7 +7,8 @@ Question answering over ICAI CA Inter and CA Final study material: agentic RAG o
 | Phase | Modules | State |
 | --- | --- | --- |
 | 1. Ingest and chunk | `ingest.py`, `chunk.py`, `check_phase1.py` | Built; OCR check blocked (see below) |
-| 2. Hybrid baseline | `index.py`, `retrieve.py`, `answer.py` | Not started |
+| 2. Hybrid baseline | `index.py`, `retrieve.py`, `answer.py` | Built; baseline run waits on gold review |
+| 3. Eval harness | `eval_set.py`, `eval.py` | Built (checkpointing, Act-mismatch subsets) |
 
 ## Setup
 
@@ -31,4 +32,10 @@ python chunk.py --doc inter-advanced-accounting-chapter-2-chapter-2   # print on
 
 Each chunk record has `chunk_id, doc_id, path, level, subject, part, chapter, unit, doc_type, exam_session, framework, page_start, page_end, heading_path, para_no, labels, block_types, table_ids, paper, n_tokens, text`.
 
-Known issue: the two files the PRD lists for OCR (`FR Ch 13 Unit 2`, `FM Ch 9 unit 3`) are one-page PDFs whose other pages were removed from the file. They already have a text layer, so OCR adds nothing. The full units need to be downloaded again from the ICAI BoS site.
+## Known gaps
+
+- **Truncated source PDFs.** `FR Ch 13 Unit 2` and `FM Ch 9 unit 3` are one-page PDFs whose other pages were removed from the file. They already have a text layer, so OCR adds nothing. Download them again from the ICAI BoS site.
+- **Income-tax Act mismatch.** The CA Inter Income-tax study material follows the Income-tax Act, 2025 (new section numbers, "tax year"). Every Suggested Answer and MTP (May 24 to May 26) follows the Income-tax Act, 1961. Eval questions from that paper are tagged `act_mismatch`, and metrics are reported with and without them.
+- **No old-to-new section crosswalk.** The material has no correlation table, only 6 inline mentions ("Erstwhile section 44AD", "Corresponding to section 10(37A)") covering 5 sections. Too sparse for a graph edge type, and no crosswalk is built by hand.
+- **Eval covers CA Inter only.** The corpus has Suggested Answers and MTPs for CA Inter only, so CA Final and the AS vs Ind AS separation are not covered by the benchmark.
+- **Groq free tier.** 100 requests/day and 8,000 tokens/minute per model. Eval runs checkpoint per question (`--name` resumes). One reasoning effort (`config.REASONING_EFFORT`) is used for every phase.
