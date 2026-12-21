@@ -190,6 +190,7 @@ def summarize(rows: list[dict]) -> list[dict]:
             judged = [r for r in rs if r.get("correctness") is not None]
             planned = [r for r in rs if "plan_fallback" in (r.get("trace") or {})]
             looped = [r for r in rs if "n_checks" in (r.get("trace") or {})]
+            grounded = [r for r in rs if "ungrounded_refs" in (r.get("trace") or {})]
             out.append({
                 "subset": subset, "type": t, "n": len(rs),
                 "recall_at_k": round(sum(r["recall"] for r in rs) / len(rs), 3),
@@ -205,6 +206,8 @@ def summarize(rows: list[dict]) -> list[dict]:
                                              / len(planned), 3) if planned else None),
                 "sub_questions_per_q": (round(sum(r["trace"]["n_sub_questions"] for r in planned)
                                               / len(planned), 2) if planned else None),
+                "ungrounded_refs_per_q": (round(sum(len(r["trace"]["ungrounded_refs"]) for r in grounded)
+                                                / len(grounded), 2) if grounded else None),
                 "checks_per_q": (round(sum(r["trace"]["n_checks"] for r in looped) / len(looped), 2)
                                  if looped else None),
                 "expansion_hops_per_q": (round(sum(r["trace"]["n_expansion_hops"] for r in looped)
@@ -398,6 +401,10 @@ def rescore(run_dir: Path) -> None:
         r["type"], r["gold_docs"], r["reviewed"] = item["type"], item["gold_docs"], item.get("reviewed", False)
         r["act_mismatch"] = bool(item.get("act_mismatch"))
         r["recall"], r["all_gold_hit"] = retrieval_recall(item["gold_docs"], r["retrieved"], catalog, chunks_meta)
+        if r.get("raw_answer"):                  # Phase 6 grounding check: regex only, no LLM
+            from answer import ungrounded_references
+            sent = [chunks_meta[c] for c in r.get("sources_sent") or r["retrieved"]]
+            r["trace"] = {**(r.get("trace") or {}), "ungrounded_refs": ungrounded_references(r["raw_answer"], sent)}
     with (run_dir / "results.jsonl").open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")

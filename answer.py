@@ -104,9 +104,77 @@ def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -
     chunks = sent
     raw = normalize_citation_marks(resp["text"])
     answer, citations = resolve_citations(raw, chunks)
+    ungrounded = ungrounded_references(raw, chunks)
+    answer = flag_ungrounded(answer, ungrounded)
     return {"answer": answer, "raw_answer": raw, "citations": citations, "llm": resp,
+            "ungrounded_refs": ungrounded,
             "llm_seconds": resp["seconds"], "sources_sent": [c["chunk_id"] for c in chunks],
             "retried_truncated": retried}
+
+
+# ---------------------------------------------------------------------------- Phase 6 grounding
+# A reference in the answer is grounded when at least one chunk it cites contains it.
+#   standards (AS n, Ind AS n, SA n, SQC/SRE/SAE/SRS n): same standard named in a cited chunk
+#   sections: "Section n(x)" / "u/s n" / bare "under 40A(2)"; with a subsection, the cited chunk
+#   must contain n(x); without one, a section ref with that number (any Act)
+#   rules: "Rule n" named in a cited chunk
+_BARE_SEC_RE = re.compile(r"\b(?:under|u/s\.?|as per)\s+(?P<n>\d{1,3}[A-Z]{1,3})(?P<sub>(?:\s?\([0-9A-Za-z]{1,5}\))*)")
+
+
+def _first_sub(sub: str) -> str:
+    m = re.match(r"\s?\(([0-9A-Za-z]{1,5})\)", sub or "")
+    return m.group(1) if m else ""
+
+
+def references_in(text: str) -> list[dict]:
+    """[{label, kind, key, sub}] for every standard / section / rule reference in text."""
+    import refs
+
+    out = []
+    for m in refs._STD_RE.finditer(text):
+        if m.group("ind"):
+            key = f"Ind AS {int(m.group('ind_n'))}"
+        elif m.group("as_n"):
+            key = f"AS {int(m.group('as_n'))}"
+        else:
+            key = f"{m.group('std')} {int(m.group('std_n'))}"
+        out.append({"label": key, "kind": "standard", "key": key, "sub": ""})
+    for rx in (refs._SEC_RE, _BARE_SEC_RE):
+        for m in rx.finditer(text):
+            more = m.groupdict().get("more") or ""
+            for i, n in enumerate(refs._expand_more(m.group("n"), more)):
+                sub = _first_sub(m.group("sub")) if i == 0 else ""
+                out.append({"label": f"Section {n}" + (f"({sub})" if sub else ""), "kind": "section",
+                            "key": n, "sub": sub})
+    for m in refs._RULE_RE.finditer(text):
+        out.append({"label": f"Rule {m.group('n')}", "kind": "rule", "key": m.group("n"), "sub": ""})
+    seen, uniq = set(), []
+    for r in out:
+        if (r["kind"], r["key"], r["sub"]) not in seen:
+            seen.add((r["kind"], r["key"], r["sub"]))
+            uniq.append(r)
+    return uniq
+
+
+def ungrounded_references(raw_answer: str, chunks: list[dict]) -> list[str]:
+    """Labels of references in the answer that no cited chunk contains."""
+    cited = sorted({int(n) for n in re.findall(r"\[(\d{1,2})\]", raw_answer) if 1 <= int(n) <= len(chunks)})
+    texts = [chunks[n - 1]["text"] for n in cited]
+    have = [references_in(t) for t in texts]
+    missing = []
+    for r in references_in(raw_answer):
+        if r["kind"] == "section" and r["sub"]:
+            pat = re.compile(rf"(?<![0-9A-Za-z]){re.escape(r['key'])}\s?\({re.escape(r['sub'])}\)")
+            ok = any(pat.search(t) for t in texts)
+        else:
+            ok = any(h["kind"] == r["kind"] and h["key"] == r["key"] for hs in have for h in hs)
+        if not ok:
+            missing.append(r["label"])
+    return missing
+
+
+def flag_ungrounded(answer_text: str, labels: list[str]) -> str:
+    return answer_text + "".join(f"\n\nUnverified reference: {x}" for x in labels)
 
 
 def normalize_citation_marks(text: str) -> str:
@@ -130,7 +198,8 @@ def answer(question: str, filters: dict | None = None, k: int = config.FINAL_K,
         "retrieved": [c["chunk_id"] for c in chunks],
         "trace": {"retrieval": trace,
                   "sources_dropped": len(chunks) - len(out["sources_sent"]),
-                  "retried_truncated": out["retried_truncated"]},
+                  "retried_truncated": out["retried_truncated"],
+                  "ungrounded_refs": out["ungrounded_refs"]},
         "tokens": out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })
