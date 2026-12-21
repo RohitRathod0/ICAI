@@ -104,3 +104,13 @@ def test_citation_pairs_table_row_is_one_claim():
            "| **Tangible** – a physical good (e.g., car, handset). | Shapes delivery. | [1] |\n"
            "| **Features** – design, quality. | Differentiates. | [1][2] |")
     assert [ns for _, ns in citation_pairs(raw)] == [[1], [1, 2]]
+
+
+def test_phase4_verdict():
+    from eval import phase4_verdict
+    comp = {"recall_at_k_delta": 0.25}
+    single = {"regressed": ["q02"]}
+    assert "PASS" in phase4_verdict(comp, {"improved": ["q40"], "regressed": ["q11"]}, single)
+    assert "FAIL" in phase4_verdict(comp, {"improved": [], "regressed": ["q11"]}, single)
+    assert "FAIL" in phase4_verdict({"recall_at_k_delta": 0.0}, {"improved": [], "regressed": []}, single)
+    assert "FAIL" in phase4_verdict(comp, {"improved": [], "regressed": []}, {"regressed": ["q02", "q05"]})

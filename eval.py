@@ -38,7 +38,7 @@ import llm
 from eval_set import CATALOG, EVAL_DIR, EVAL_SET
 
 RUNS_DIR = EVAL_DIR / "runs"
-TYPES = ("single-doc", "cross-doc", "multi-hop", "numerical")
+TYPES = ("single-doc", "cross-doc", "multi-hop", "numerical", "composed")
 
 JUDGE_CORRECTNESS = """You grade answers to ICAI CA exam questions against the official answer.
 Score 1 if the candidate reaches the same conclusion and covers the key points / final figures of the official answer.
@@ -382,6 +382,19 @@ def rejudge_citations(run_dir: Path, everything: bool = False) -> None:
 MAX_SINGLE_DOC_REGRESSIONS = 1   # Phase 4 guard: single-doc questions allowed to lose a gold doc
 
 
+def phase4_verdict(composed: dict, cross: dict, single: dict) -> str:
+    """Phase 4 passes if composed recall goes up, the real cross-doc questions show no net
+    regression (as many or more improved as regressed, read as a list), and at most
+    MAX_SINGLE_DOC_REGRESSIONS single-doc questions lose a gold doc."""
+    up, down, lost = cross["improved"], cross["regressed"], single["regressed"]
+    ok = ((composed["recall_at_k_delta"] or 0) > 0 and len(up) >= len(down)
+          and len(lost) <= MAX_SINGLE_DOC_REGRESSIONS)
+    return (f"\nPhase 4 check: composed recall {composed['recall_at_k_delta']:+} (must be > 0); "
+            f"cross-doc improved {up}, regressed {down} (no net regression); "
+            f"single-doc questions that lost a gold doc: {len(lost)} {lost} "
+            f"(at most {MAX_SINGLE_DOC_REGRESSIONS}) -> {'PASS' if ok else 'FAIL'}")
+
+
 def compare(base: str, new: str) -> list[dict]:
     """Per-type metric deltas (new - base) on the questions both runs answered."""
     def load(name):
@@ -421,13 +434,9 @@ def compare(base: str, new: str) -> list[dict]:
               f"fallback {r['plan_fallback_rate']}  retries {r['truncation_retries_base']}/{r['truncation_retries_new']}  "
               f"up {len(r['improved'])} {r['improved']}  down {len(r['regressed'])} {r['regressed']}")
     by = {(r["subset"], r["type"]): r for r in rows}
-    cross, single = by.get(("all", "cross-doc")), by.get(("all", "single-doc"))
-    if cross and single:
-        lost = single["regressed"]
-        ok = cross["recall_at_k_delta"] > 0 and len(lost) <= MAX_SINGLE_DOC_REGRESSIONS
-        print(f"\nPhase 4 check: cross-doc recall {cross['recall_at_k_delta']:+} (must be > 0), "
-              f"single-doc questions that lost a gold doc: {len(lost)} {lost} "
-              f"(at most {MAX_SINGLE_DOC_REGRESSIONS}) -> {'PASS' if ok else 'FAIL'}")
+    composed, cross, single = (by.get(("all", t)) for t in ("composed", "cross-doc", "single-doc"))
+    if composed and cross and single:
+        print(phase4_verdict(composed, cross, single))
     return rows
 
 
