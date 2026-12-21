@@ -107,7 +107,15 @@ def citation_pairs(raw_answer: str) -> list[tuple[str, list[int]]]:
     claims = []
     # "... direction. [1]" -> "... direction [1]." so a trailing marker stays with its sentence
     raw_answer = re.sub(r"([.!?])((?:\s*\[\d{1,2}\])+)", r"\2\1", raw_answer)
-    for sent in re.split(r"(?<=[.!?])\s+|\n+", raw_answer):
+    # A table row is one claim (its cells are split at "e.g." etc. otherwise, and the
+    # trailing "| [1] |" source cell would be dropped); prose is split into sentences.
+    pieces = []
+    for line in raw_answer.split("\n"):
+        if line.lstrip().startswith("|"):
+            pieces.append(line)
+        else:
+            pieces += re.split(r"(?<=[.!?])\s+", line)
+    for sent in pieces:
         nums = [int(n) for n in re.findall(r"\[(\d{1,2})\]", sent)]
         text = re.sub(r"\[\d{1,2}\]", "", sent).strip()
         if nums and len(text) > 15:
@@ -220,6 +228,8 @@ def main() -> None:
     ap.add_argument("-k", type=int, default=config.FINAL_K, help="chunks per question (default FINAL_K)")
     ap.add_argument("--retrieval-only", action="store_true",
                     help="retrieve only: recall without answer or judge calls (agent still plans)")
+    ap.add_argument("--rejudge-citations", metavar="RUN_DIR",
+                    help="re-run only the citation judge on saved raw answers (no answer calls)")
     ap.add_argument("--compare", nargs=2, metavar=("BASE_RUN", "NEW_RUN"),
                     help="per-type deltas between two run folders (names under data/eval/runs)")
     args = ap.parse_args()
@@ -228,6 +238,9 @@ def main() -> None:
         return
     if args.compare:
         compare(*args.compare)
+        return
+    if args.rejudge_citations:
+        rejudge_citations(Path(args.rejudge_citations))
         return
 
     items = [json.loads(l) for l in EVAL_SET.open(encoding="utf-8")]
@@ -332,6 +345,28 @@ def rescore(run_dir: Path) -> None:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     print(f"rescored {len(rows)} questions ({sum(r['reviewed'] for r in rows)} with reviewed gold)")
+    write_metrics(run_dir, rows)
+
+
+def rejudge_citations(run_dir: Path) -> None:
+    """Re-score citations from saved raw_answer + sources_sent with the current judge."""
+    run_dir = run_dir if run_dir.is_dir() else RUNS_DIR / run_dir
+    chunks_meta = {c["chunk_id"]: c for c in _load_chunk_meta()}
+    path = run_dir / "results.jsonl"
+    rows = [json.loads(l) for l in path.open(encoding="utf-8")]
+    for r in rows:
+        if not r.get("raw_answer"):
+            print(f"  {r['qid']}: no raw_answer saved, skipped")
+            continue
+        sources = [chunks_meta[c] for c in r.get("sources_sent") or r["retrieved"]]
+        cit = judge_citations(r["raw_answer"], sources)
+        print(f"  {r['qid']}: cites {r['citation_supported']}/{r['citation_pairs']} -> "
+              f"{cit['supported']}/{cit['pairs']}")
+        r["citation_pairs"], r["citation_supported"] = cit["pairs"], cit["supported"]
+        r["citation_verdicts"] = cit.get("verdicts")
+        tmp = path.with_suffix(".tmp")          # rewrite after every row: safe to interrupt
+        tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
+        tmp.replace(path)
     write_metrics(run_dir, rows)
 
 

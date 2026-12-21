@@ -96,3 +96,10 @@ def test_compare_deltas(tmp_path):
     out = {(r["subset"], r["type"]): r for r in compare(str(tmp_path / "a"), str(tmp_path / "b"))}
     assert out[("all", "cross-doc")]["recall_at_k_delta"] == 0.5    # q3 ignored: not in both runs
     assert out[("all", "single-doc")]["recall_at_k_delta"] == 0.0
+
+
+def test_citation_pairs_table_row_is_one_claim():
+    raw = ("| Characteristic | Effect | Source |\n|---|---|---|\n"
+           "| **Tangible** – a physical good (e.g., car, handset). | Shapes delivery. | [1] |\n"
+           "| **Features** – design, quality. | Differentiates. | [1][2] |")
+    assert [ns for _, ns in citation_pairs(raw)] == [[1], [1, 2]]
