@@ -69,6 +69,12 @@ FINAL_K = 8
 # rejects a request whose prompt plus expected output passes 8,000 tokens/minute, so the
 # lowest-ranked sources are dropped until the prompt fits. Same budget for every system.
 PROMPT_TOKEN_BUDGET = 6000
+# Groq counts prompt + max_tokens against tokens-per-minute: max_tokens is shrunk so the
+# request fits (llm.fit_max_tokens). 0 disables. MARGIN covers chat-template overhead
+# and tokenizer differences (Groq's count ran ~170 above cl100k on q13).
+LLM_TPM_LIMIT = int(os.environ.get("LLM_TPM_LIMIT", "8000"))
+TPM_MARGIN = 400
+MIN_OUTPUT_TOKENS = 1500
 
 # --- LLM (Groq, OpenAI-compatible) -------------------------------------------
 try:

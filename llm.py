@@ -19,9 +19,25 @@ def client():
     return _client
 
 
+def _prompt_tokens(messages: list[dict]) -> int:
+    import tiktoken
+    enc = tiktoken.get_encoding(config.TOKENIZER)
+    return sum(len(enc.encode(m.get("content") or "")) + 8 for m in messages)
+
+
+def fit_max_tokens(messages: list[dict], max_tokens: int) -> int:
+    """Groq counts prompt + max_tokens against the per-minute limit, so shrink max_tokens
+    to keep the request under it (never below MIN_OUTPUT_TOKENS)."""
+    if not config.LLM_TPM_LIMIT:
+        return max_tokens
+    room = config.LLM_TPM_LIMIT - _prompt_tokens(messages) - config.TPM_MARGIN
+    return max(config.MIN_OUTPUT_TOKENS, min(max_tokens, room))
+
+
 def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = False,
          reasoning_effort: str = config.REASONING_EFFORT, max_tokens: int = 4096, retries: int = 6) -> dict:
-    """Return {"text", "prompt_tokens", "completion_tokens", "seconds", "model"}."""
+    """Return {"text", "prompt_tokens", "completion_tokens", "seconds", "model", "finish_reason"}."""
+    max_tokens = fit_max_tokens(messages, max_tokens)
     kwargs = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
     if model.startswith("openai/gpt-oss"):
         kwargs["reasoning_effort"] = reasoning_effort
@@ -56,7 +72,12 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
             print(f"[llm] {type(exc).__name__}: retrying in {wait}s")
             time.sleep(wait)
     usage = resp.usage
+    finish = getattr(resp.choices[0], "finish_reason", None)
+    if finish == "length":
+        print(f"[llm] output cut at max_tokens={max_tokens} ({model})")
     return {
+        "finish_reason": finish,
+        "max_tokens": max_tokens,
         "text": resp.choices[0].message.content or "",
         "prompt_tokens": getattr(usage, "prompt_tokens", 0),
         "completion_tokens": getattr(usage, "completion_tokens", 0),

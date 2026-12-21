@@ -52,3 +52,14 @@ def test_tpm_413_gives_up_after_two_waits(monkeypatch):
     with pytest.raises(FakeErr):
         llm.chat([{"role": "user", "content": "hi"}])
     assert len(calls) == 3
+
+
+def test_fit_max_tokens_keeps_request_under_tpm(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "LLM_TPM_LIMIT", 8000)
+    small = [{"role": "user", "content": "hi"}]
+    assert llm.fit_max_tokens(small, 4096) == 4096
+    big = [{"role": "user", "content": "word " * 6000}]      # ~6000 tokens
+    got = llm.fit_max_tokens(big, 4096)
+    assert config.MIN_OUTPUT_TOKENS <= got < 4096
+    assert llm._prompt_tokens(big) + got <= 8000 - config.TPM_MARGIN or got == config.MIN_OUTPUT_TOKENS
