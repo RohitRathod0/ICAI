@@ -34,8 +34,16 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
             break
         except Exception as exc:  # rate limits / transient errors: back off and retry
             status = getattr(exc, "status_code", None)
-            if attempt == retries - 1 or status == 413:   # 413: request over the token limit
+            # Groq returns 413 "tokens per minute" when this request plus the last minute's
+            # usage passes the TPM limit; the same request succeeds once the minute has
+            # passed, so wait it out (twice at most). Any other 413 is a real size error.
+            tpm_413 = status == 413 and "tokens per minute" in str(exc) and attempt < 2
+            if attempt == retries - 1 or (status == 413 and not tpm_413):
                 raise
+            if tpm_413:
+                print("[llm] 413 tokens-per-minute: waiting 65s for the window to clear")
+                time.sleep(65)
+                continue
             # Rate limits: honour Retry-After when the server sends it, else back off.
             headers = getattr(getattr(exc, "response", None), "headers", None) or {}
             try:
