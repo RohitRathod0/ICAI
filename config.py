@@ -75,6 +75,8 @@ PROMPT_TOKEN_BUDGET = 6000
 LLM_TPM_LIMIT = int(os.environ.get("LLM_TPM_LIMIT", "8000"))
 TPM_MARGIN = 400
 MIN_OUTPUT_TOKENS = 1500
+RETRY_OUTPUT_TOKENS = 5000      # a truncated answer is retried with sources trimmed to leave this
+                                # (q23 ran out of output in reasoning even at 4,096)
 
 # --- LLM (Groq, OpenAI-compatible) -------------------------------------------
 try:

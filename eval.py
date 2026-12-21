@@ -348,8 +348,9 @@ def rescore(run_dir: Path) -> None:
     write_metrics(run_dir, rows)
 
 
-def rejudge_citations(run_dir: Path) -> None:
-    """Re-score citations from saved raw_answer + sources_sent with the current judge."""
+def rejudge_citations(run_dir: Path, everything: bool = False) -> None:
+    """Re-score citations from saved raw_answer + sources_sent with the current judge.
+    By default only rows whose claim/source pairs changed under the current pairing."""
     run_dir = run_dir if run_dir.is_dir() else RUNS_DIR / run_dir
     chunks_meta = {c["chunk_id"]: c for c in _load_chunk_meta()}
     path = run_dir / "results.jsonl"
@@ -359,6 +360,10 @@ def rejudge_citations(run_dir: Path) -> None:
             print(f"  {r['qid']}: no raw_answer saved, skipped")
             continue
         sources = [chunks_meta[c] for c in r.get("sources_sent") or r["retrieved"]]
+        pairs = sum(len([n for n in ns if 1 <= n <= len(sources)])
+                    for _, ns in citation_pairs(r["raw_answer"]))
+        if pairs == r["citation_pairs"] and not everything:
+            continue                            # pairing unchanged: keep the saved verdicts
         cit = judge_citations(r["raw_answer"], sources)
         print(f"  {r['qid']}: cites {r['citation_supported']}/{r['citation_pairs']} -> "
               f"{cit['supported']}/{cit['pairs']}")

@@ -149,7 +149,8 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
-        "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"])},
+        "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
+                  "retried_truncated": out["retried_truncated"]},
         "tokens": plan_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })

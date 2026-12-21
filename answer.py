@@ -85,13 +85,28 @@ def build_user_prompt(question: str, chunks: list[dict],
 
 
 def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -> dict:
-    user, chunks = build_user_prompt(question, chunks)
+    user, sent = build_user_prompt(question, chunks)
     resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
                     model=model)
+    retried = False
+    if resp.get("finish_reason") == "length" and len(sent) > 1:
+        # Output cut (the TPM cap left too little room after a long prompt): retry once
+        # with fewer sources so the answer has RETRY_OUTPUT_TOKENS of room.
+        budget = config.LLM_TPM_LIMIT - config.TPM_MARGIN - config.RETRY_OUTPUT_TOKENS
+        user2, sent2 = build_user_prompt(question, sent, budget)
+        if len(sent2) < len(sent):
+            first = resp
+            resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user2}],
+                            model=model, max_tokens=config.RETRY_OUTPUT_TOKENS)
+            for key in ("prompt_tokens", "completion_tokens", "seconds"):
+                resp[key] += first[key]
+            sent, retried = sent2, True
+    chunks = sent
     raw = normalize_citation_marks(resp["text"])
     answer, citations = resolve_citations(raw, chunks)
     return {"answer": answer, "raw_answer": raw, "citations": citations, "llm": resp,
-            "llm_seconds": resp["seconds"], "sources_sent": [c["chunk_id"] for c in chunks]}
+            "llm_seconds": resp["seconds"], "sources_sent": [c["chunk_id"] for c in chunks],
+            "retried_truncated": retried}
 
 
 def normalize_citation_marks(text: str) -> str:
@@ -114,7 +129,8 @@ def answer(question: str, filters: dict | None = None, k: int = config.FINAL_K,
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
         "trace": {"retrieval": trace,
-                  "sources_dropped": len(chunks) - len(out["sources_sent"])},
+                  "sources_dropped": len(chunks) - len(out["sources_sent"]),
+                  "retried_truncated": out["retried_truncated"]},
         "tokens": out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })

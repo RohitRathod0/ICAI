@@ -63,3 +63,24 @@ def test_prompt_budget_drops_lowest_ranked_sources():
     assert 1 <= len(kept) < 8 and [c["chunk_id"] for c in kept] == [f"c{i}" for i in range(len(kept))]
     _, all_kept = build_user_prompt("What is audit?", chunks, budget=100_000)
     assert len(all_kept) == 8
+
+
+def test_generate_retries_truncated_answer_with_fewer_sources(monkeypatch):
+    import answer, llm
+    chunks = [{"chunk_id": f"c{i}", "doc_type": "study_material", "level": "CA Inter",
+               "subject": "Auditing & Ethics", "chapter": 1, "unit": None, "part": None,
+               "para_no": None, "page_start": 1, "heading_path": ["H"], "text": "word " * 700}
+              for i in range(8)]
+    calls = []
+
+    def fake_chat(messages, model=None, **kw):
+        calls.append(messages[1]["content"])
+        cut = len(calls) == 1
+        return {"text": "" if cut else "Answer [1].", "prompt_tokens": 100, "completion_tokens": 50,
+                "seconds": 1.0, "model": "m", "finish_reason": "length" if cut else "stop"}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    out = answer.generate("Q?", chunks)
+    assert len(calls) == 2 and out["retried_truncated"]
+    assert len(calls[1]) < len(calls[0]) and out["raw_answer"] == "Answer [1]."
+    assert out["llm"]["prompt_tokens"] == 200 and len(out["sources_sent"]) < 8
