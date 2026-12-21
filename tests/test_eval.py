@@ -1,4 +1,5 @@
 """Offline tests for eval.py metric helpers."""
+import json
 import sys
 from pathlib import Path
 
@@ -62,3 +63,36 @@ def test_parse_verdicts_tolerates_lists_and_strings():
 def test_citation_pairs_marker_after_full_stop():
     claims = citation_pairs("- **Common purpose** – it creates unanimity of purpose. [1]  \n- It guides resource allocation in the firm. [2][3]")
     assert [ns for _, ns in claims] == [[1], [2, 3]]
+
+
+def test_run_config_unchanged_for_default_baseline():
+    from eval import run_config
+    import config
+    assert "retrieval_only" not in run_config("baseline")
+    assert run_config("baseline")["k"] == config.FINAL_K
+    assert run_config("agent", 12, True)["k"] == 12 and run_config("agent", 12, True)["retrieval_only"]
+
+
+def test_summarize_retrieval_only_and_plan_stats():
+    rows = [{"type": "cross-doc", "recall": 1.0, "all_gold_hit": True, "correctness": None,
+             "citation_pairs": 0, "citation_supported": 0, "tokens": 10, "seconds": 1.0,
+             "trace": {"plan_fallback": True, "n_sub_questions": 1}},
+            {"type": "cross-doc", "recall": 0.5, "all_gold_hit": False, "correctness": None,
+             "citation_pairs": 0, "citation_supported": 0, "tokens": 10, "seconds": 1.0,
+             "trace": {"plan_fallback": False, "n_sub_questions": 3}}]
+    s = {(x["subset"], x["type"]): x for x in summarize(rows)}[("all", "cross-doc")]
+    assert s["correctness"] is None and s["plan_fallback_rate"] == 0.5 and s["sub_questions_per_q"] == 2.0
+
+
+def test_compare_deltas(tmp_path):
+    from eval import compare
+    def row(qid, t, recall):
+        return {"qid": qid, "type": t, "recall": recall, "all_gold_hit": recall == 1.0, "correctness": 1.0,
+                "citation_pairs": 1, "citation_supported": 1, "tokens": 1, "seconds": 1.0, "trace": {}}
+    for name, rs in (("a", [row("q1", "cross-doc", 0.5), row("q2", "single-doc", 1.0)]),
+                     ("b", [row("q1", "cross-doc", 1.0), row("q2", "single-doc", 1.0), row("q3", "cross-doc", 0.0)])):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "results.jsonl").write_text("\n".join(json.dumps(r) for r in rs), encoding="utf-8")
+    out = {(r["subset"], r["type"]): r for r in compare(str(tmp_path / "a"), str(tmp_path / "b"))}
+    assert out[("all", "cross-doc")]["recall_at_k_delta"] == 0.5    # q3 ignored: not in both runs
+    assert out[("all", "single-doc")]["recall_at_k_delta"] == 0.0

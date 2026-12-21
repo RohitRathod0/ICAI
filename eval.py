@@ -16,6 +16,9 @@ Usage:
     python eval.py --system baseline --limit 3       # smoke test
     python eval.py --system baseline --reviewed-only # only hand-reviewed questions
     python eval.py --rescore data/eval/runs/<run>    # recompute recall after editing gold_docs
+    python eval.py --system agent --name phase4      # Phase 4 decomposition agent
+    python eval.py --system agent --retrieval-only -k 12 --name phase4-k12   # recall only
+    python eval.py --compare baseline phase4         # per-type deltas + Phase 4 pass check
 """
 from __future__ import annotations
 
@@ -50,18 +53,22 @@ Return JSON: {"verdicts": [{"claim": <claim number>, "source": <source number>, 
 # --------------------------------------------------------------------------
 # systems under test
 # --------------------------------------------------------------------------
-def make_system(name: str):
+def make_system(name: str, k: int = config.FINAL_K, retrieval_only: bool = False):
     from retrieve import Retriever
 
     retriever = Retriever(("study",))           # never the Q&A collection
     if name == "baseline":
         from answer import answer
 
-        return (lambda q: answer(q, None, config.FINAL_K, retriever)), retriever
+        if retrieval_only:
+            return (lambda q: {"retrieved": [c["chunk_id"] for c in retriever.retrieve(q, None, k)],
+                               "answer": None, "raw_answer": None, "sources_sent": None,
+                               "trace": {}, "tokens": 0, "seconds": 0.0}), retriever
+        return (lambda q: answer(q, None, k, retriever)), retriever
     if name == "agent":
         from agent import run as agent_run      # Phase 4+
 
-        return (lambda q: agent_run(q, retriever)), retriever
+        return (lambda q: agent_run(q, retriever, k, answer=not retrieval_only)), retriever
     raise ValueError(name)
 
 
@@ -163,21 +170,37 @@ def summarize(rows: list[dict]) -> list[dict]:
             if not rs:
                 continue
             cites = [r for r in rs if r["citation_pairs"]]
+            judged = [r for r in rs if r.get("correctness") is not None]
+            planned = [r for r in rs if "plan_fallback" in (r.get("trace") or {})]
             out.append({
                 "subset": subset, "type": t, "n": len(rs),
                 "recall_at_k": round(sum(r["recall"] for r in rs) / len(rs), 3),
                 "all_gold_hit": round(sum(r["all_gold_hit"] for r in rs) / len(rs), 3),
-                "correctness": round(sum(r["correctness"] for r in rs) / len(rs), 3),
+                "correctness": (round(sum(r["correctness"] for r in judged) / len(judged), 3)
+                                if judged else None),
                 "citation_precision": round(sum(r["citation_supported"] for r in cites)
                                             / max(1, sum(r["citation_pairs"] for r in cites)), 3),
                 "tokens_per_q": round(sum(r["tokens"] for r in rs) / len(rs)),
                 "seconds_per_q": round(sum(r["seconds"] for r in rs) / len(rs), 1),
+                "plan_fallback_rate": (round(sum(r["trace"]["plan_fallback"] for r in planned)
+                                             / len(planned), 3) if planned else None),
+                "sub_questions_per_q": (round(sum(r["trace"]["n_sub_questions"] for r in planned)
+                                              / len(planned), 2) if planned else None),
             })
     return out
 
 
-def run_config(system: str) -> dict:
+def run_config(system: str, k: int = config.FINAL_K, retrieval_only: bool = False) -> dict:
     """Settings that must not change within a run (checked when a run is resumed)."""
+    cfg = _base_config(system)
+    if k != config.FINAL_K:
+        cfg["k"] = k
+    if retrieval_only:
+        cfg["retrieval_only"] = True
+    return cfg
+
+
+def _base_config(system: str) -> dict:
     return {"system": system, "llm": config.LLM_MODEL, "reasoning_effort": config.REASONING_EFFORT,
             "judge": config.JUDGE_MODEL, "judge_reasoning_effort": config.JUDGE_REASONING_EFFORT,
             "embed": config.EMBED_MODEL_HUB, "rerank": config.RERANK_MODEL_HUB, "k": config.FINAL_K,
@@ -194,9 +217,17 @@ def main() -> None:
     ap.add_argument("--name", help="run folder name (default: <system>-<timestamp>); "
                                    "an existing folder is resumed")
     ap.add_argument("--rescore", help="run folder: recompute recall with the current gold, no LLM calls")
+    ap.add_argument("-k", type=int, default=config.FINAL_K, help="chunks per question (default FINAL_K)")
+    ap.add_argument("--retrieval-only", action="store_true",
+                    help="retrieve only: recall without answer or judge calls (agent still plans)")
+    ap.add_argument("--compare", nargs=2, metavar=("BASE_RUN", "NEW_RUN"),
+                    help="per-type deltas between two run folders (names under data/eval/runs)")
     args = ap.parse_args()
     if args.rescore:
         rescore(Path(args.rescore))
+        return
+    if args.compare:
+        compare(*args.compare)
         return
 
     items = [json.loads(l) for l in EVAL_SET.open(encoding="utf-8")]
@@ -210,7 +241,7 @@ def main() -> None:
     # Checkpointing: results.jsonl is appended one question at a time; a rerun with the
     # same --name skips finished questions, but only if the run settings are unchanged.
     cfg_path, results_path = run_dir / "config.json", run_dir / "results.jsonl"
-    cfg = run_config(args.system)
+    cfg = run_config(args.system, args.k, args.retrieval_only)
     if cfg_path.exists():
         saved = json.loads(cfg_path.read_text(encoding="utf-8"))
         changed = {k: (saved.get(k), v) for k, v in cfg.items() if saved.get(k) != v}
@@ -227,7 +258,7 @@ def main() -> None:
           f"{len(done)} already done, {len(todo)} to run -> {run_dir}")
 
     if todo:
-        system, retriever = make_system(args.system)
+        system, retriever = make_system(args.system, args.k, args.retrieval_only)
         chunks_meta = retriever.chunks           # reuse: no second copy of the chunk data
         with results_path.open("a", encoding="utf-8") as f:
             for n, item in enumerate(todo, len(done) + 1):
@@ -237,8 +268,12 @@ def main() -> None:
                     sources = [chunks_meta[c] for c in res.get("sources_sent") or res["retrieved"]]
                     recall, all_hit = retrieval_recall(item["gold_docs"], res["retrieved"],
                                                        catalog, chunks_meta)
-                    corr = judge_correctness(item, res["answer"])
-                    cit = judge_citations(res["raw_answer"], res.get("sources") or sources)
+                    if args.retrieval_only:
+                        corr = {"score": None, "reason": "retrieval-only run"}
+                        cit = {"pairs": 0, "supported": 0, "precision": None, "verdicts": []}
+                    else:
+                        corr = judge_correctness(item, res["answer"])
+                        cit = judge_citations(res["raw_answer"], res.get("sources") or sources)
                 except Exception as exc:     # e.g. daily request limit: stop, resume later
                     print(f"\n[stopped] {item['qid']}: {type(exc).__name__}: {str(exc)[:300]}\n"
                           f"{len(rows)} questions saved. Resume with: "
@@ -298,6 +333,50 @@ def rescore(run_dir: Path) -> None:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     print(f"rescored {len(rows)} questions ({sum(r['reviewed'] for r in rows)} with reviewed gold)")
     write_metrics(run_dir, rows)
+
+
+SINGLE_DOC_TOLERANCE = 0.05   # Phase 4 guard: single-doc recall may not drop more than this
+
+
+def compare(base: str, new: str) -> list[dict]:
+    """Per-type metric deltas (new - base) on the questions both runs answered."""
+    def load(name):
+        path = Path(name) if Path(name).is_dir() else RUNS_DIR / name
+        return path, {r["qid"]: r for r in (json.loads(l) for l in (path / "results.jsonl").open(encoding="utf-8"))}
+
+    (_, a), (new_dir, b) = load(base), load(new)
+    common = sorted(set(a) & set(b))
+    sa = {(s["subset"], s["type"]): s for s in summarize([a[q] for q in common])}
+    sb = {(s["subset"], s["type"]): s for s in summarize([b[q] for q in common])}
+    rows = []
+    for key in sb:
+        if key not in sa:
+            continue
+        row = {"subset": key[0], "type": key[1], "n": sb[key]["n"]}
+        for m in ("recall_at_k", "all_gold_hit", "correctness", "citation_precision", "tokens_per_q"):
+            x, y = sa[key].get(m), sb[key].get(m)
+            row[f"{m}_base"], row[f"{m}_new"] = x, y
+            row[f"{m}_delta"] = round(y - x, 3) if x is not None and y is not None else None
+        row["plan_fallback_rate"] = sb[key].get("plan_fallback_rate")
+        rows.append(row)
+    with (new_dir / f"compare_vs_{Path(base).name}.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"{len(common)} common questions ({len(a)} in {base}, {len(b)} in {new})")
+    for r in rows:
+        print(f"  {r['subset']:17s} {r['type']:10s} n={r['n']:2d}  recall {r['recall_at_k_base']} -> "
+              f"{r['recall_at_k_new']} ({r['recall_at_k_delta']:+})  all_gold {r['all_gold_hit_delta']:+}  "
+              f"correct {r['correctness_delta']}  cites {r['citation_precision_delta']}  "
+              f"fallback {r['plan_fallback_rate']}")
+    by = {(r["subset"], r["type"]): r for r in rows}
+    cross, single = by.get(("all", "cross-doc")), by.get(("all", "single-doc"))
+    if cross and single:
+        ok = cross["recall_at_k_delta"] > 0 and single["recall_at_k_delta"] >= -SINGLE_DOC_TOLERANCE
+        print(f"\nPhase 4 check: cross-doc recall {cross['recall_at_k_delta']:+} (must be > 0), "
+              f"single-doc recall {single['recall_at_k_delta']:+} (must be >= -{SINGLE_DOC_TOLERANCE}) "
+              f"-> {'PASS' if ok else 'FAIL'}")
+    return rows
 
 
 def _load_chunk_meta() -> list[dict]:

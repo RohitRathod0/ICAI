@@ -73,7 +73,15 @@ def plan(question: str, catalog: dict[str, set[str]]) -> tuple[list[dict], dict]
         raw = json.loads(resp["text"])
     except json.JSONDecodeError:
         raw = {}
-    return _clean_plan(raw, question, catalog), resp
+    subs = _clean_plan(raw if isinstance(raw, dict) else {}, question, catalog)
+    resp["fallback"] = not _clean_plan_had_valid(raw)
+    return subs, resp
+
+
+def _clean_plan_had_valid(raw) -> bool:
+    """True when the planner returned at least one usable sub-question (no fallback)."""
+    subs = raw.get("sub_questions") if isinstance(raw, dict) else None
+    return any(isinstance(s, dict) and str(s.get("query") or "").strip() for s in (subs or []))
 
 
 def retrieve_sub(retriever, sub: dict, k: int) -> tuple[list[dict], dict]:
@@ -117,7 +125,8 @@ def merge(rankings: list[list[dict]], k: int) -> list[dict]:
     return out
 
 
-def run(question: str, retriever=None, k: int = config.FINAL_K) -> dict:
+def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = True) -> dict:
+    """answer=False stops after retrieval (planner call only): for cheap recall runs."""
     from retrieve import Retriever
 
     retriever = retriever or Retriever(("study",))
@@ -129,16 +138,19 @@ def run(question: str, retriever=None, k: int = config.FINAL_K) -> dict:
         rankings.append(hits)
         sub_traces.append({**sub, "retrieval": tr})
     chunks = merge(rankings, k)
+    plan_tokens = plan_resp["prompt_tokens"] + plan_resp["completion_tokens"]
+    trace = {"plan": sub_traces, "n_sub_questions": len(subs), "plan_fallback": plan_resp["fallback"],
+             "plan_tokens": plan_tokens, "plan_seconds": plan_resp["seconds"]}
+    if not answer:
+        return {"question": question, "answer": None, "raw_answer": None, "sources_sent": None,
+                "retrieved": [c["chunk_id"] for c in chunks], "trace": trace,
+                "tokens": plan_tokens, "seconds": round(time.time() - t0, 2)}
     out = generate(question, chunks)
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
-        "trace": {"plan": sub_traces, "n_sub_questions": len(subs),
-                  "plan_tokens": plan_resp["prompt_tokens"] + plan_resp["completion_tokens"],
-                  "plan_seconds": plan_resp["seconds"],
-                  "sources_dropped": len(chunks) - len(out["sources_sent"])},
-        "tokens": (plan_resp["prompt_tokens"] + plan_resp["completion_tokens"]
-                   + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"]),
+        "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"])},
+        "tokens": plan_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })
     return out
@@ -156,6 +168,7 @@ def main() -> None:
     for i, s in enumerate(out["trace"]["plan"], 1):
         print(f"[sub {i}] {s['query']}\n        level={s['level']} subjects={s['subjects']} "
               f"framework={s['framework']} topped_up={s['retrieval']['topped_up']}")
+    print(f"plan_fallback={out['trace']['plan_fallback']}")
     print(f"\n{out['answer']}\n\n({out['tokens']} tokens, {out['seconds']}s)")
 
 
