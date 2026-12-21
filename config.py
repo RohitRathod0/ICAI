@@ -92,7 +92,7 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 # Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
 # Gemini, everything else Groq. eval.py records provider + model for every role per run.
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")                 # answer
-PLANNER_MODEL = os.environ.get("PLANNER_MODEL", GEMINI_MODEL)                  # Phase 4/5 planner
+PLANNER_MODEL = os.environ.get("PLANNER_MODEL", LLM_MODEL)                     # Phase 4/5 planner
 SUFFICIENCY_MODEL = os.environ.get("SUFFICIENCY_MODEL", PLANNER_MODEL)         # Phase 5 check
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "openai/gpt-oss-20b")              # Groq, fixed for all runs
 # One reasoning effort for every phase (baseline answer, planner, sufficiency check, final

@@ -125,3 +125,25 @@ def test_loop_expands_reference_node_and_caps_hops(monkeypatch):
     assert first["kind"] == "expand" and first["added"] == ["s68a"]      # s68b scores below the shown chunk
     assert tr["nodes_followed"] == ["Companies Act s.68"]
     assert tr["n_checks"] <= agent.MAX_HOPS and not tr["all_covered"]
+
+
+def test_one_sufficiency_call_per_hop_covers_all_subquestions(monkeypatch):
+    """Four sub-questions, none ever covered: exactly one check call per hop, each carrying
+    all four sub-questions, and at most MAX_HOPS (3) calls for the question."""
+    import refs
+    monkeypatch.setattr(refs, "nodes_of", lambda ids: [])
+    seen = []
+
+    def chat(messages, **kw):
+        seen.append(messages[-1]["content"])
+        n = len(seen)
+        return {"text": json.dumps({"sub_questions": [
+            {"i": i, "covered": False, "missing": "x", "rewrite": f"r{i} hop{n}"} for i in range(1, 5)]}),
+            "prompt_tokens": 1, "completion_tokens": 1}
+    monkeypatch.setattr(agent.llm, "chat", chat)
+    subs = [{"query": f"s{i}", "level": None, "subjects": [], "framework": None} for i in range(1, 5)]
+    by_query = {f"r{i} hop{h}": [_t(f"n{i}{h}", f"d{i}{h}")] for i in range(1, 5) for h in range(1, 6)}
+    ranks, tr, _ = sufficiency_loop("Q", subs, [[_t(f"a{i}", f"d{i}")] for i in range(1, 5)],
+                                    LoopRetriever(by_query, {}), 8, [lambda c: True] * 4)
+    assert len(seen) == tr["n_checks"] == agent.MAX_HOPS == 3
+    assert all(all(f"Sub-question {i}:" in p for i in range(1, 5)) for p in seen)
