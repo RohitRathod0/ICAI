@@ -20,6 +20,7 @@ Usage:
     python eval.py --system agent --retrieval-only -k 12 --name phase4-k12   # recall only
     python eval.py --compare baseline phase4         # per-type deltas + Phase 4 pass check
     python eval.py --rejudge-citations baseline --all-rows   # citation judge only, all rows
+    python eval.py --rejudge-correctness baseline --qids q08,q10   # after fixing official answers
 """
 from __future__ import annotations
 
@@ -80,14 +81,18 @@ def chapter_key(meta: dict) -> tuple:
     return (meta["level"], meta["subject"], meta.get("part") or "", str(meta["chapter"]))
 
 
-def retrieval_recall(gold_docs: list[str], retrieved: list[str], catalog: dict,
+def retrieval_recall(gold_docs: list, retrieved: list[str], catalog: dict,
                      chunks_meta: dict) -> tuple[float, bool]:
-    gold = {chapter_key(catalog[d]) for d in gold_docs if d in catalog}
+    """Chapter-level recall. A gold slot is a doc id, or a list of doc ids that hold the
+    same rule equally well (alternative gold): the slot is hit if any of them is retrieved."""
+    slots = {frozenset(chapter_key(catalog[d]) for d in ([g] if isinstance(g, str) else g) if d in catalog)
+             for g in gold_docs}
+    slots.discard(frozenset())
     got = {chapter_key(chunks_meta[c]) for c in retrieved if c in chunks_meta}
-    if not gold:
+    if not slots:
         return 0.0, False
-    hit = len(gold & got)
-    return hit / len(gold), hit == len(gold)
+    hit = sum(bool(slot & got) for slot in slots)
+    return hit / len(slots), hit == len(slots)
 
 
 def judge_correctness(item: dict, answer_text: str) -> dict:
@@ -234,6 +239,9 @@ def main() -> None:
                     help="re-run only the citation judge on saved raw answers (no answer calls)")
     ap.add_argument("--all-rows", action="store_true",
                     help="with --rejudge-citations: re-judge every row, not only changed pairings")
+    ap.add_argument("--rejudge-correctness", metavar="RUN_DIR",
+                    help="re-judge correctness of saved answers against the current official answers (with --qids)")
+    ap.add_argument("--qids", help="comma-separated qids for --rejudge-correctness")
     ap.add_argument("--compare", nargs=2, metavar=("BASE_RUN", "NEW_RUN"),
                     help="per-type deltas between two run folders (names under data/eval/runs)")
     args = ap.parse_args()
@@ -242,6 +250,9 @@ def main() -> None:
         return
     if args.compare:
         compare(*args.compare)
+        return
+    if args.rejudge_correctness:
+        rejudge_correctness(Path(args.rejudge_correctness), (args.qids or "").split(","))
         return
     if args.rejudge_citations:
         rejudge_citations(Path(args.rejudge_citations), everything=args.all_rows)
@@ -374,6 +385,25 @@ def rejudge_citations(run_dir: Path, everything: bool = False) -> None:
         r["citation_pairs"], r["citation_supported"] = cit["pairs"], cit["supported"]
         r["citation_verdicts"] = cit.get("verdicts")
         tmp = path.with_suffix(".tmp")          # rewrite after every row: safe to interrupt
+        tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
+        tmp.replace(path)
+    write_metrics(run_dir, rows)
+
+
+def rejudge_correctness(run_dir: Path, qids: list[str]) -> None:
+    """Re-judge correctness of saved answers against the current official answers
+    (after an official answer is corrected). Answers and retrieval are not re-run."""
+    run_dir = run_dir if run_dir.is_dir() else RUNS_DIR / run_dir
+    gold = {i["qid"]: i for i in (json.loads(l) for l in EVAL_SET.open(encoding="utf-8"))}
+    path = run_dir / "results.jsonl"
+    rows = [json.loads(l) for l in path.open(encoding="utf-8")]
+    for r in rows:
+        if r["qid"] not in qids or not r.get("answer"):
+            continue
+        corr = judge_correctness(gold[r["qid"]], r["answer"])
+        print(f"  {r['qid']}: correct {r['correctness']} -> {corr['score']}  ({corr['reason'][:100]})")
+        r["correctness"], r["correctness_reason"] = corr["score"], corr["reason"]
+        tmp = path.with_suffix(".tmp")
         tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
         tmp.replace(path)
     write_metrics(run_dir, rows)

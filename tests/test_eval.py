@@ -114,3 +114,11 @@ def test_phase4_verdict():
     assert "FAIL" in phase4_verdict(comp, {"improved": [], "regressed": ["q11"]}, single)
     assert "FAIL" in phase4_verdict({"recall_at_k_delta": 0.0}, {"improved": [], "regressed": []}, single)
     assert "FAIL" in phase4_verdict(comp, {"improved": [], "regressed": []}, {"regressed": ["q02", "q05"]})
+
+
+def test_recall_alternative_gold_slot():
+    retrieved = ["inter-aa-ch2#0003"]
+    alt = [["inter-aa-ch2", "inter-law-ch1"]]
+    assert retrieval_recall(alt, retrieved, CAT, CHUNKS) == (1.0, True)
+    assert retrieval_recall([*alt, "inter-aa-ch10-u1"], retrieved, CAT, CHUNKS) == (0.5, False)
+    assert retrieval_recall(["inter-law-ch1"], retrieved, CAT, CHUNKS) == (0.0, False)

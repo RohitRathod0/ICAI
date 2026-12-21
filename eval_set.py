@@ -487,10 +487,11 @@ def write_review(final: list[dict], cat: dict) -> None:
             f.write(f"**Question:** {p['question'][:1200]}\n\n")
             f.write(f"**Official answer (start):** {p['official_answer'][:600]}…\n\n")
             f.write("**Proposed gold:**\n")
-            for d in p["gold_docs"]:
-                c = cat[d]
-                f.write(f"- `{d}`: {c['subject']} ch {c['chapter']}"
-                        f"{' u' + c['unit'] if c['unit'] else ''}, {c['title']}\n")
+            for g in p["gold_docs"]:
+                alts = [g] if isinstance(g, str) else g
+                f.write("- " + " **or** ".join(
+                    f"`{d}`: {cat[d]['subject']} ch {cat[d]['chapter']}"
+                    f"{' u' + cat[d]['unit'] if cat[d]['unit'] else ''}, {cat[d]['title']}" for d in alts) + "\n")
             f.write(f"\n_Why:_ {p['gold_reason']}\n\n")
 
 
