@@ -15,6 +15,7 @@ Gold sources must be checked by hand: edit `gold_docs` in eval_set.jsonl
 
 Usage:
     python eval_set.py extract
+    python eval_set.py extract-mtp      # Model Test Papers -> data/eval/candidates_mtp.jsonl
     python eval_set.py propose [--seed 11]
 """
 from __future__ import annotations
@@ -144,6 +145,167 @@ def extract() -> list[dict]:
             f.write(json.dumps(it, ensure_ascii=False) + "\n")
     by = Counter(it["subject"] + (f" ({it['part']})" if it["part"] else "") for it in items)
     print(f"{len(items)} Q/A pairs from {len(docs)} files -> {CANDIDATES}")
+    for k, v in by.most_common():
+        print(f"  {v:4d}  {k}")
+    return items
+
+
+# --------------------------------------------------------------------------
+# extract-mtp
+# --------------------------------------------------------------------------
+CANDIDATES_MTP = EVAL_DIR / "candidates_mtp.jsonl"
+_MTP_START_RE = re.compile(r"^(ANSWERS?\s+OF\s+)?MODEL\s+TEST\s+PAPER\s*[–\-]?\s*(\d+)\s*$", re.I)
+# A heading, not the instruction "3. Part II comprises ... descriptive type answers".
+_DESCRIPTIVE_RE = re.compile(r"^(?:PART|DIVISION|ANSWERS?\s+OF\s+PART)\b[^.]{0,60}?descriptive", re.I)
+_QNUM_RE = re.compile(r"^(\d{1,2})\s*\.\s*(.*)$")
+
+
+def _split_questions(lines: list[str], need_sub: dict[int, bool] | None = None) -> dict[int, list[str]]:
+    """Split a descriptive block into numbered questions. Numbers must run in sequence, so a
+    "2." inside a list is not taken for Question 2; in answers, a question whose wording has
+    sub-parts must restart with "(a)"."""
+    out: dict[int, list[str]] = {}
+    cur = 0
+    for l in lines:
+        m = _QNUM_RE.match(l)
+        if m and int(m.group(1)) == cur + 1:
+            rest = m.group(2)
+            if need_sub is None or not need_sub.get(cur + 1) or rest.startswith("(a)"):
+                cur += 1
+                out[cur] = [rest] if rest else []
+                continue
+        if cur:
+            out[cur].append(l)
+    return out
+
+
+def extract_mtp() -> list[dict]:
+    """Model Test Papers: questions and answers sit in separate parts of the same file.
+    Pair them by (MTP number, paper, question, sub-part); keep a pair only when the answer
+    has every sub-part the question has."""
+    docs: dict[str, list[dict]] = defaultdict(list)
+    with config.PAGES_PATH.open(encoding="utf-8") as f:
+        for line in f:
+            r = json.loads(line)
+            if r["doc_type"] == "mtp":
+                docs[r["doc_id"]].append(r)
+
+    items, stats = [], Counter()
+    for doc_id, pages in docs.items():
+        pages.sort(key=lambda r: r["page"])
+        cleaned = clean_pages([p["text"] for p in pages])
+        blocks: dict[tuple, list[tuple[str, int]]] = defaultdict(list)
+        mode = mtp = key = paper = None
+        subject = part = None
+        capture = False
+        for page, lines in zip(pages, cleaned):
+            # Headings repeated in every paper ("SECTION B – GOODS AND SERVICES TAX") look
+            # like running headers to clean_pages, so read headings from the raw lines and
+            # take content only from the cleaned ones.
+            kept = Counter(re.sub(r"\s+", " ", x).strip() for x in lines)
+            raw_lines = [re.sub(r"\s+", " ", x).strip() for x in page["text"].split("\n")]
+            raw_lines = [x for x in raw_lines if x]
+            for i, s in enumerate(raw_lines):
+                is_heading = bool(_MTP_START_RE.match(s) or _PAPER_RE.match(s) or _SECTION_RE.match(s)
+                                  or _DESCRIPTIVE_RE.match(s))
+                if not is_heading:
+                    if kept[s] <= 0:
+                        continue                # removed by clean_pages (running header/footer)
+                    kept[s] -= 1
+                # Headings act only when they change something: the same line repeated as a
+                # page header must not reset the block.
+                m = _MTP_START_RE.match(s)
+                if m:
+                    # A real start is followed by its PAPER/SECTION heading; the same line used
+                    # as a page header runs straight into content.
+                    nxt = raw_lines[i + 1: i + 4]
+                    if not any(_PAPER_RE.match(x) or _SECTION_RE.match(x) for x in nxt):
+                        continue
+                    new = ("a" if m.group(1) else "q"), int(m.group(2))
+                    if new != (mode, mtp):
+                        (mode, mtp), key, paper, capture = new, None, None, False
+                    continue
+                m = _PAPER_RE.match(s)
+                if m and s.isupper() and mtp:
+                    new = canonical_paper(m.group(2))
+                    if new != paper:
+                        paper = new
+                        subject, part = new
+                        key, capture = (mode, mtp, subject, part), False
+                    continue
+                m = _SECTION_RE.match(s)
+                if m and s.isupper() and mtp and not key and re.search(r"(?i)income|goods", m.group(2)):
+                    paper = ("Taxation", None)  # the GST series has no "PAPER – 3" line
+                    subject, part, key = "Taxation", None, (mode, mtp, "Taxation", None)
+                if m and s.isupper() and key:
+                    name = m.group(2).lower()
+                    new_subject, new_part = subject, part
+                    if "tax" in paper[0].lower() or "income" in name or "goods" in name:
+                        new_subject = f"Section {m.group(1).upper()} Taxation"
+                    elif "financial management" in name:
+                        new_part = "FM"
+                    elif "strategic management" in name:
+                        new_part = "SM"
+                    if (new_subject, new_part) != (subject, part):
+                        subject, part = new_subject, new_part
+                        key, capture = (mode, mtp, subject, part), False
+                    continue
+                if key and len(s) < 90 and _DESCRIPTIVE_RE.match(s):
+                    capture = True
+                    blocks[key] = []            # the last descriptive heading wins
+                    continue
+                if key and capture:
+                    blocks[key].append((s, page["page"]))
+        for (mode, mtp, subject, part), qlines in list(blocks.items()):
+            if mode != "q":
+                continue
+            alines = blocks.get(("a", mtp, subject, part))
+            if not alines:
+                stats["no answer block"] += 1
+                continue
+            qs = _split_questions([l for l, _ in qlines])
+            qsub = {n: bool(_split_subparts(v).keys() - {""}) for n, v in qs.items()}
+            ans = _split_questions([l for l, _ in alines], qsub)
+            first_page = {}
+            cur = 0
+            for l, pg in qlines:
+                m = _QNUM_RE.match(l)
+                if m and int(m.group(1)) == cur + 1:
+                    cur += 1
+                    first_page[cur] = pg
+            for n, ql in qs.items():
+                if n not in ans:
+                    stats["question without answer"] += 1
+                    continue
+                qp, ap_ = _split_subparts(ql), _split_subparts(ans[n])
+                subs = sorted(qp.keys() - {""}) or [""]
+                if not set(subs) <= set(ap_.keys()) and subs != [""]:
+                    stats["sub-parts mismatch"] += 1
+                    continue
+                for sub in subs:
+                    q = qp.get(sub) or qp.get("")
+                    if sub and qp.get(""):
+                        q = f"{qp['']}\n{q}"
+                    a = ap_.get(sub) if sub else "\n".join(ap_.values())
+                    if not q or not a or len(a.split()) < 20:
+                        stats["too short"] += 1
+                        continue
+                    marks = _MARKS_RE.search(q)
+                    group = "G1" if "group-1" in doc_id else "G2" if "group-2" in doc_id else "X"
+                    items.append({
+                        "id": f"MTP{mtp} {group} | {subject}{' ' + part if part else ''} | Q{n}{sub}",
+                        "source_doc": doc_id, "page": first_page.get(n), "exam_session": f"MTP {mtp}",
+                        "subject": subject, "part": part, "level": pages[0]["level"],
+                        "question": _MARKS_RE.sub("", q).strip(), "official_answer": a,
+                        "marks": int(marks.group(1)) if marks else None,
+                    })
+                    stats["pairs"] += 1
+    EVAL_DIR.mkdir(parents=True, exist_ok=True)
+    with CANDIDATES_MTP.open("w", encoding="utf-8") as f:
+        for it in items:
+            f.write(json.dumps(it, ensure_ascii=False) + "\n")
+    by = Counter(it["subject"] + (f" ({it['part']})" if it["part"] else "") for it in items)
+    print(f"{len(items)} MTP Q/A pairs from {len(docs)} files -> {CANDIDATES_MTP}  {dict(stats)}")
     for k, v in by.most_common():
         print(f"  {v:4d}  {k}")
     return items
@@ -332,10 +494,15 @@ def write_review(final: list[dict], cat: dict) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["extract", "propose"])
+    ap.add_argument("step", choices=["extract", "extract-mtp", "propose"])
     ap.add_argument("--seed", type=int, default=11)
     args = ap.parse_args()
-    extract() if args.step == "extract" else propose(args.seed)
+    if args.step == "extract":
+        extract()
+    elif args.step == "extract-mtp":
+        extract_mtp()
+    else:
+        propose(args.seed)
 
 
 if __name__ == "__main__":

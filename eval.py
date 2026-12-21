@@ -191,6 +191,7 @@ def summarize(rows: list[dict]) -> list[dict]:
                                             / max(1, sum(r["citation_pairs"] for r in cites)), 3),
                 "tokens_per_q": round(sum(r["tokens"] for r in rs) / len(rs)),
                 "seconds_per_q": round(sum(r["seconds"] for r in rs) / len(rs), 1),
+                "truncation_retries": sum(bool((r.get("trace") or {}).get("retried_truncated")) for r in rs),
                 "plan_fallback_rate": (round(sum(r["trace"]["plan_fallback"] for r in planned)
                                              / len(planned), 3) if planned else None),
                 "sub_questions_per_q": (round(sum(r["trace"]["n_sub_questions"] for r in planned)
@@ -401,6 +402,8 @@ def compare(base: str, new: str) -> list[dict]:
             row[f"{m}_base"], row[f"{m}_new"] = x, y
             row[f"{m}_delta"] = round(y - x, 3) if x is not None and y is not None else None
         row["plan_fallback_rate"] = sb[key].get("plan_fallback_rate")
+        row["truncation_retries_base"] = sa[key].get("truncation_retries")
+        row["truncation_retries_new"] = sb[key].get("truncation_retries")
         qs = [q for q in common if key[1] in ("overall", a[q]["type"])
               and (key[0] == "all" or not a[q].get("act_mismatch"))]
         row["improved"] = sorted(q for q in qs if b[q]["recall"] > a[q]["recall"])
@@ -415,7 +418,7 @@ def compare(base: str, new: str) -> list[dict]:
         print(f"  {r['subset']:17s} {r['type']:10s} n={r['n']:2d}  recall {r['recall_at_k_base']} -> "
               f"{r['recall_at_k_new']} ({r['recall_at_k_delta']:+})  all_gold {r['all_gold_hit_delta']:+}  "
               f"correct {r['correctness_delta']}  cites {r['citation_precision_delta']}  "
-              f"fallback {r['plan_fallback_rate']}  "
+              f"fallback {r['plan_fallback_rate']}  retries {r['truncation_retries_base']}/{r['truncation_retries_new']}  "
               f"up {len(r['improved'])} {r['improved']}  down {len(r['regressed'])} {r['regressed']}")
     by = {(r["subset"], r["type"]): r for r in rows}
     cross, single = by.get(("all", "cross-doc")), by.get(("all", "single-doc"))
