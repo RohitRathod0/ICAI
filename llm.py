@@ -56,13 +56,15 @@ def _prompt_tokens(messages: list[dict]) -> int:
     return sum(len(enc.encode(m.get("content") or "")) + 8 for m in messages)
 
 
-def fit_max_tokens(messages: list[dict], max_tokens: int) -> int:
+def fit_max_tokens(messages: list[dict], max_tokens: int, model: str | None = None) -> int:
     """Groq counts prompt + max_tokens against the per-minute limit, so shrink max_tokens
-    to keep the request under it (never below MIN_OUTPUT_TOKENS)."""
-    if not config.LLM_TPM_LIMIT:
+    to keep the request under it (or under the model's context window, if smaller). Never
+    below MIN_OUTPUT_TOKENS, or a quarter of the limit for small-limit models."""
+    limit = config.GROQ_TOKEN_LIMITS.get(model, config.LLM_TPM_LIMIT)
+    if not limit:
         return max_tokens
-    room = config.LLM_TPM_LIMIT - _prompt_tokens(messages) - config.TPM_MARGIN
-    return max(config.MIN_OUTPUT_TOKENS, min(max_tokens, room))
+    room = limit - _prompt_tokens(messages) - config.TPM_MARGIN
+    return max(min(config.MIN_OUTPUT_TOKENS, limit // 4), min(max_tokens, room))
 
 
 # ---------------------------------------------------------------------------- Gemini errors
@@ -140,7 +142,7 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
     "finish_reason", "max_tokens"}."""
     provider = provider_of(model)
     if provider == "groq":
-        max_tokens = fit_max_tokens(messages, max_tokens)
+        max_tokens = fit_max_tokens(messages, max_tokens, model)
     kwargs = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
     if model.startswith("openai/gpt-oss") or provider == "gemini":
         kwargs["reasoning_effort"] = reasoning_effort
@@ -167,6 +169,8 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
             # passed, so wait it out (twice at most). Any other 413 is a real size error.
             tpm_413 = status == 413 and "tokens per minute" in str(exc) and attempt < 2
             if status == 413 and not tpm_413:
+                raise
+            if status in (400, 401, 403, 404, 422):     # same request fails again at temperature 0
                 raise
             if tpm_413:
                 print("[llm] 413 tokens-per-minute: waiting 65s for the window to clear")

@@ -120,3 +120,21 @@ def test_gemini_503_backs_off_and_400_raises():
     assert llm._handle_gemini_error(_Err(503), 1, 6) == 30.0
     with pytest.raises(_Err):
         llm._handle_gemini_error(_Err(400), 0, 6)
+
+
+def test_fit_max_tokens_uses_per_model_limit(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "GROQ_TOKEN_LIMITS", {"small-model": 4096})
+    msg = [{"role": "user", "content": "word " * 2000}]
+    got = llm.fit_max_tokens(msg, 3000, "small-model")
+    assert llm._prompt_tokens(msg) + got <= 4096 - config.TPM_MARGIN
+    assert llm.fit_max_tokens(msg, 3000, "other") == 3000          # falls back to LLM_TPM_LIMIT
+
+
+def test_400_is_not_retried(monkeypatch):
+    fake, calls = _client([FakeErr(400, "Failed to generate JSON")])
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    with pytest.raises(FakeErr):
+        llm.chat([{"role": "user", "content": "x"}], model="allam-2-7b", json_mode=True)
+    assert len(calls) == 1

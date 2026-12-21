@@ -134,8 +134,16 @@ def check_sufficiency(question: str, subs: list[dict], rankings: list[list[dict]
     for i, (sub, rank) in enumerate(zip(subs, rankings), 1):
         ev = "\n".join(f"  [{i}.{j}] {_snippet(c)}" for j, c in enumerate(rank[:show], 1)) or "  (no excerpts)"
         parts.append(f"Sub-question {i}: {sub['query']}\nExcerpts:\n{ev}\n")
-    resp = llm.chat([{"role": "system", "content": SUFFICIENCY}, {"role": "user", "content": "\n".join(parts)}],
-                    model=config.SUFFICIENCY_MODEL, json_mode=True, max_tokens=3000)
+    try:
+        resp = llm.chat([{"role": "system", "content": SUFFICIENCY}, {"role": "user", "content": "\n".join(parts)}],
+                        model=config.SUFFICIENCY_MODEL, json_mode=True, max_tokens=3000)
+    except llm.DailyLimitError:
+        raise
+    except Exception as exc:   # e.g. Groq 400 "Failed to generate JSON": no verdict -> covered
+        status = getattr(exc, "status_code", None)
+        if status not in (400, 422):
+            raise
+        resp = {"text": "", "prompt_tokens": 0, "completion_tokens": 0, "error": str(exc)[:200]}
     try:
         raw = json.loads(resp["text"]).get("sub_questions") or []
     except (json.JSONDecodeError, AttributeError):

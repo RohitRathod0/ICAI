@@ -147,3 +147,15 @@ def test_one_sufficiency_call_per_hop_covers_all_subquestions(monkeypatch):
                                     LoopRetriever(by_query, {}), 8, [lambda c: True] * 4)
     assert len(seen) == tr["n_checks"] == agent.MAX_HOPS == 3
     assert all(all(f"Sub-question {i}:" in p for i in range(1, 5)) for p in seen)
+
+
+def test_sufficiency_json_failure_counts_as_covered(monkeypatch):
+    class Err(Exception):
+        status_code = 400
+
+    def chat(messages, **kw):
+        raise Err("Failed to generate JSON")
+    monkeypatch.setattr(agent.llm, "chat", chat)
+    subs = [{"query": "q", "level": None, "subjects": [], "framework": None}]
+    verdicts, resp = agent.check_sufficiency("Q", subs, [[_t("a", "d1")]], 2)
+    assert verdicts[0]["covered"] and not verdicts[0]["parsed"] and resp["prompt_tokens"] == 0

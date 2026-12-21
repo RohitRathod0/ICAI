@@ -73,6 +73,11 @@ PROMPT_TOKEN_BUDGET = 6000
 # request fits (llm.fit_max_tokens). 0 disables. MARGIN covers chat-template overhead
 # and tokenizer differences (Groq's count ran ~170 above cl100k on q13).
 LLM_TPM_LIMIT = int(os.environ.get("LLM_TPM_LIMIT", "8000"))
+# Per-model overrides read from Groq's x-ratelimit-limit-tokens header (2026-12-22) and the
+# models API context_window; a model not listed uses LLM_TPM_LIMIT. "limit" is the smaller of
+# tokens-per-minute and context window: both cap prompt + max_tokens.
+GROQ_TOKEN_LIMITS = {"allam-2-7b": 4096,                       # TPM 6000, context 4096
+                     "openai/gpt-oss-safeguard-20b": 2000}     # TPM 2000
 TPM_MARGIN = 400
 MIN_OUTPUT_TOKENS = 1500
 RETRY_OUTPUT_TOKENS = 5000      # a truncated answer is retried with sources trimmed to leave this
@@ -92,8 +97,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 # Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
 # Gemini, everything else Groq. eval.py records provider + model for every role per run.
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")                 # answer
-PLANNER_MODEL = os.environ.get("PLANNER_MODEL", LLM_MODEL)                     # Phase 4/5 planner
-SUFFICIENCY_MODEL = os.environ.get("SUFFICIENCY_MODEL", PLANNER_MODEL)         # Phase 5 check
+PLANNER_MODEL = os.environ.get("PLANNER_MODEL", "allam-2-7b")                  # Phase 4/5 planner
+SUFFICIENCY_MODEL = os.environ.get("SUFFICIENCY_MODEL", "qwen/qwen3.8-27b")     # Phase 5 check
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "openai/gpt-oss-20b")              # Groq, fixed for all runs
 # One reasoning effort for every phase (baseline answer, planner, sufficiency check, final
 # answer), so phase-to-phase gains are not partly an effort change. eval.py records it and
