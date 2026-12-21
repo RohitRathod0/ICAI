@@ -19,6 +19,7 @@ Usage:
     python eval.py --system agent --name phase4      # Phase 4 decomposition agent
     python eval.py --system agent --retrieval-only -k 12 --name phase4-k12   # recall only
     python eval.py --compare baseline phase4         # per-type deltas + Phase 4 pass check
+    python eval.py --rejudge-citations baseline --all-rows   # citation judge only, all rows
 """
 from __future__ import annotations
 
@@ -230,6 +231,8 @@ def main() -> None:
                     help="retrieve only: recall without answer or judge calls (agent still plans)")
     ap.add_argument("--rejudge-citations", metavar="RUN_DIR",
                     help="re-run only the citation judge on saved raw answers (no answer calls)")
+    ap.add_argument("--all-rows", action="store_true",
+                    help="with --rejudge-citations: re-judge every row, not only changed pairings")
     ap.add_argument("--compare", nargs=2, metavar=("BASE_RUN", "NEW_RUN"),
                     help="per-type deltas between two run folders (names under data/eval/runs)")
     args = ap.parse_args()
@@ -240,7 +243,7 @@ def main() -> None:
         compare(*args.compare)
         return
     if args.rejudge_citations:
-        rejudge_citations(Path(args.rejudge_citations))
+        rejudge_citations(Path(args.rejudge_citations), everything=args.all_rows)
         return
 
     items = [json.loads(l) for l in EVAL_SET.open(encoding="utf-8")]
@@ -375,7 +378,7 @@ def rejudge_citations(run_dir: Path, everything: bool = False) -> None:
     write_metrics(run_dir, rows)
 
 
-SINGLE_DOC_TOLERANCE = 0.05   # Phase 4 guard: single-doc recall may not drop more than this
+MAX_SINGLE_DOC_REGRESSIONS = 1   # Phase 4 guard: single-doc questions allowed to lose a gold doc
 
 
 def compare(base: str, new: str) -> list[dict]:
@@ -398,6 +401,10 @@ def compare(base: str, new: str) -> list[dict]:
             row[f"{m}_base"], row[f"{m}_new"] = x, y
             row[f"{m}_delta"] = round(y - x, 3) if x is not None and y is not None else None
         row["plan_fallback_rate"] = sb[key].get("plan_fallback_rate")
+        qs = [q for q in common if key[1] in ("overall", a[q]["type"])
+              and (key[0] == "all" or not a[q].get("act_mismatch"))]
+        row["improved"] = sorted(q for q in qs if b[q]["recall"] > a[q]["recall"])
+        row["regressed"] = sorted(q for q in qs if b[q]["recall"] < a[q]["recall"])
         rows.append(row)
     with (new_dir / f"compare_vs_{Path(base).name}.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
@@ -408,14 +415,16 @@ def compare(base: str, new: str) -> list[dict]:
         print(f"  {r['subset']:17s} {r['type']:10s} n={r['n']:2d}  recall {r['recall_at_k_base']} -> "
               f"{r['recall_at_k_new']} ({r['recall_at_k_delta']:+})  all_gold {r['all_gold_hit_delta']:+}  "
               f"correct {r['correctness_delta']}  cites {r['citation_precision_delta']}  "
-              f"fallback {r['plan_fallback_rate']}")
+              f"fallback {r['plan_fallback_rate']}  "
+              f"up {len(r['improved'])} {r['improved']}  down {len(r['regressed'])} {r['regressed']}")
     by = {(r["subset"], r["type"]): r for r in rows}
     cross, single = by.get(("all", "cross-doc")), by.get(("all", "single-doc"))
     if cross and single:
-        ok = cross["recall_at_k_delta"] > 0 and single["recall_at_k_delta"] >= -SINGLE_DOC_TOLERANCE
+        lost = single["regressed"]
+        ok = cross["recall_at_k_delta"] > 0 and len(lost) <= MAX_SINGLE_DOC_REGRESSIONS
         print(f"\nPhase 4 check: cross-doc recall {cross['recall_at_k_delta']:+} (must be > 0), "
-              f"single-doc recall {single['recall_at_k_delta']:+} (must be >= -{SINGLE_DOC_TOLERANCE}) "
-              f"-> {'PASS' if ok else 'FAIL'}")
+              f"single-doc questions that lost a gold doc: {len(lost)} {lost} "
+              f"(at most {MAX_SINGLE_DOC_REGRESSIONS}) -> {'PASS' if ok else 'FAIL'}")
     return rows
 
 
