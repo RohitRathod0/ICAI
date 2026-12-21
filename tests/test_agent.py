@@ -54,3 +54,74 @@ def test_retrieve_sub_tops_up_and_drops_other_framework():
     hits, tr = retrieve_sub(r, sub, 3)
     assert [c["chunk_id"] for c in hits] == ["f1", "u1", "u2"]
     assert tr["topped_up"] == 2
+
+
+# ---------------------------------------------------------------- Phase 5 loop
+import json
+
+import agent
+from agent import _interleave, sufficiency_loop
+
+
+def _t(cid, doc, text="x"):
+    return {"chunk_id": cid, "doc_id": doc, "framework": None, "text": text, "heading_path": []}
+
+
+def test_interleave_keeps_old_evidence():
+    got = [c["chunk_id"] for c in _interleave([_t("n1", "d"), _t("o1", "d")], [_t("o1", "d"), _t("o2", "d")])]
+    assert got == ["n1", "o1", "o2"]
+
+
+class LoopRetriever:
+    """retrieve() answers rewrites; rerank() orders by a fixed score table."""
+    def __init__(self, by_query, scores):
+        self.by_query, self.scores = by_query, scores
+
+    def retrieve(self, query, filters=None, k=8, trace=None):
+        return list(self.by_query.get(query, []))[:k]
+
+    def rerank(self, query, ids):
+        return sorted((_t(i, "d" + i) for i in dict.fromkeys(ids)), key=lambda c: -self.scores.get(c["chunk_id"], 0))
+
+
+def _fake_checks(monkeypatch, verdict_lists):
+    calls = iter(verdict_lists)
+
+    def chat(messages, **kw):
+        return {"text": json.dumps({"sub_questions": next(calls)}), "prompt_tokens": 10, "completion_tokens": 5}
+    monkeypatch.setattr(agent.llm, "chat", chat)
+
+
+def test_loop_stops_when_covered(monkeypatch):
+    _fake_checks(monkeypatch, [[{"i": 1, "covered": True}]])
+    subs = [{"query": "q", "level": None, "subjects": [], "framework": None}]
+    ranks, tr, tokens = sufficiency_loop("Q", subs, [[_t("a", "d1")]], LoopRetriever({}, {}), 8, [lambda c: True])
+    assert tr["n_checks"] == 1 and tr["n_expansion_hops"] == 0 and tr["all_covered"] and tokens == 15
+
+
+def test_loop_rewrites_when_no_node_helps(monkeypatch):
+    import refs
+    monkeypatch.setattr(refs, "nodes_of", lambda ids: [])
+    _fake_checks(monkeypatch, [
+        [{"i": 1, "covered": False, "missing": "double jeopardy", "rewrite": "double jeopardy section 26"}],
+        [{"i": 1, "covered": True}]])
+    subs = [{"query": "charged twice", "level": None, "subjects": [], "framework": None}]
+    r = LoopRetriever({"double jeopardy section 26": [_t("gca26", "gca")]}, {})
+    ranks, tr, _ = sufficiency_loop("Q", subs, [[_t("a", "d1")]], r, 8, [lambda c: True])
+    assert [c["chunk_id"] for c in ranks[0]][:2] == ["gca26", "a"]
+    assert tr["rewrites"] == ["double jeopardy section 26"] and tr["n_checks"] == 2 and tr["all_covered"]
+
+
+def test_loop_expands_reference_node_and_caps_hops(monkeypatch):
+    import refs
+    monkeypatch.setattr(refs, "nodes_of", lambda ids: ["Companies Act s.68"])
+    monkeypatch.setattr(refs, "expand", lambda node, exclude=frozenset(): [c for c in ["s68a", "s68b"] if c not in exclude])
+    never = [{"i": 1, "covered": False, "missing": "section 68 conditions", "rewrite": "buy-back section 68"}]
+    _fake_checks(monkeypatch, [never] * 5)
+    subs = [{"query": "buy-back", "level": None, "subjects": [], "framework": None}]
+    r = LoopRetriever({}, {"s68a": 9, "a": 5, "s68b": 1})
+    ranks, tr, _ = sufficiency_loop("Q", subs, [[_t("a", "d1")]], r, 8, [lambda c: True])
+    first = tr["hops"][0]["actions"][0]
+    assert first["kind"] == "expand" and first["added"] == ["s68a"]      # s68b scores below the shown chunk
+    assert tr["nodes_followed"] == ["Companies Act s.68"]
+    assert tr["n_checks"] <= agent.MAX_HOPS and not tr["all_covered"]

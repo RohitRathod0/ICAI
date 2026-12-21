@@ -30,7 +30,7 @@ def _client(errors):
 
 def test_tpm_413_waits_and_retries(monkeypatch):
     fake, calls = _client([FakeErr(413, "Request too large ... on tokens per minute (TPM): Limit 8000")])
-    monkeypatch.setattr(llm, "client", lambda: fake)
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
     monkeypatch.setattr(llm.time, "sleep", lambda s: None)
     assert llm.chat([{"role": "user", "content": "hi"}])["text"] == "ok"
     assert len(calls) == 2
@@ -38,7 +38,7 @@ def test_tpm_413_waits_and_retries(monkeypatch):
 
 def test_other_413_raises(monkeypatch):
     fake, _ = _client([FakeErr(413, "Request too large: context length exceeded")])
-    monkeypatch.setattr(llm, "client", lambda: fake)
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
     monkeypatch.setattr(llm.time, "sleep", lambda s: None)
     with pytest.raises(FakeErr):
         llm.chat([{"role": "user", "content": "hi"}])
@@ -47,7 +47,7 @@ def test_other_413_raises(monkeypatch):
 def test_tpm_413_gives_up_after_two_waits(monkeypatch):
     errs = [FakeErr(413, "tokens per minute") for _ in range(3)]
     fake, calls = _client(errs)
-    monkeypatch.setattr(llm, "client", lambda: fake)
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
     monkeypatch.setattr(llm.time, "sleep", lambda s: None)
     with pytest.raises(FakeErr):
         llm.chat([{"role": "user", "content": "hi"}])
@@ -63,3 +63,60 @@ def test_fit_max_tokens_keeps_request_under_tpm(monkeypatch):
     got = llm.fit_max_tokens(big, 4096)
     assert config.MIN_OUTPUT_TOKENS <= got < 4096
     assert llm._prompt_tokens(big) + got <= 8000 - config.TPM_MARGIN or got == config.MIN_OUTPUT_TOKENS
+
+
+# ---------------------------------------------------------------- Gemini provider
+import pytest
+
+import llm
+
+_GEMINI_429 = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": (
+    "You exceeded your current quota.\n"
+    "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, "
+    "limit: 20, model: gemini-3.8-flash, description: Generate content requests per day limit exceeded on Free Tier.\n"
+    "Please retry in 12h51m20.46s."),
+    "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+        {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}}
+_GEMINI_429_MIN = {"error": {"code": 429, "message": (
+    "* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, "
+    "limit: 5, model: gemini-3.8-flash, description: Generate content requests per minute limit exceeded on Free Tier."),
+    "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "37s"}]}}
+
+
+class _Resp:
+    def __init__(self, body):
+        self.body = body
+
+    def json(self):
+        return [self.body]          # Gemini wraps the error in a list
+
+
+class _Err(Exception):
+    def __init__(self, status, body=None):
+        self.status_code, self.response = status, _Resp(body or {})
+
+
+def test_provider_of():
+    assert llm.provider_of("gemini-3.8-flash") == "gemini"
+    assert llm.provider_of("openai/gpt-oss-120b") == "groq"
+
+
+def test_parse_gemini_quota_reads_limit_and_period():
+    q = llm.parse_gemini_quota(_GEMINI_429["error"])
+    assert q == [{"metric": "generate_content_free_tier_requests",
+                  "quota_id": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                  "limit": 20, "model": "gemini-3.8-flash", "per": "day"}]
+
+
+def test_gemini_daily_quota_raises_and_minute_quota_waits(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm, "LIMITS_LOG", tmp_path / "limits.jsonl")
+    with pytest.raises(llm.DailyLimitError):
+        llm._handle_gemini_error(_Err(429, _GEMINI_429), 0, 6)
+    assert llm._handle_gemini_error(_Err(429, _GEMINI_429_MIN), 0, 6) == 37.0
+    assert len((tmp_path / "limits.jsonl").read_text().splitlines()) == 2   # both quotas logged
+
+
+def test_gemini_503_backs_off_and_400_raises():
+    assert llm._handle_gemini_error(_Err(503), 1, 6) == 30.0
+    with pytest.raises(_Err):
+        llm._handle_gemini_error(_Err(400), 0, 6)

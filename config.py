@@ -86,8 +86,15 @@ except ImportError:
     pass
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")
-LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")       # planner + answer
-JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "openai/gpt-oss-20b")    # fixed across all eval runs
+GEMINI_BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+# Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
+# Gemini, everything else Groq. eval.py records provider + model for every role per run.
+LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")                 # answer
+PLANNER_MODEL = os.environ.get("PLANNER_MODEL", GEMINI_MODEL)                  # Phase 4/5 planner
+SUFFICIENCY_MODEL = os.environ.get("SUFFICIENCY_MODEL", PLANNER_MODEL)         # Phase 5 check
+JUDGE_MODEL = os.environ.get("JUDGE_MODEL", GEMINI_MODEL)                      # fixed across eval runs
 # One reasoning effort for every phase (baseline answer, planner, sufficiency check, final
 # answer), so phase-to-phase gains are not partly an effort change. eval.py records it and
 # refuses to resume a run under a different value.

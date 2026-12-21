@@ -67,10 +67,11 @@ def make_system(name: str, k: int = config.FINAL_K, retrieval_only: bool = False
                                "answer": None, "raw_answer": None, "sources_sent": None,
                                "trace": {}, "tokens": 0, "seconds": 0.0}), retriever
         return (lambda q: answer(q, None, k, retriever)), retriever
-    if name == "agent":
-        from agent import run as agent_run      # Phase 4+
+    if name in ("agent", "phase5"):
+        from agent import run as agent_run      # Phase 4; phase5 adds the sufficiency loop
 
-        return (lambda q: agent_run(q, retriever, k, answer=not retrieval_only)), retriever
+        loop = name == "phase5"
+        return (lambda q: agent_run(q, retriever, k, answer=not retrieval_only, loop=loop)), retriever
     raise ValueError(name)
 
 
@@ -188,6 +189,7 @@ def summarize(rows: list[dict]) -> list[dict]:
             cites = [r for r in rs if r["citation_pairs"]]
             judged = [r for r in rs if r.get("correctness") is not None]
             planned = [r for r in rs if "plan_fallback" in (r.get("trace") or {})]
+            looped = [r for r in rs if "n_checks" in (r.get("trace") or {})]
             out.append({
                 "subset": subset, "type": t, "n": len(rs),
                 "recall_at_k": round(sum(r["recall"] for r in rs) / len(rs), 3),
@@ -203,6 +205,10 @@ def summarize(rows: list[dict]) -> list[dict]:
                                              / len(planned), 3) if planned else None),
                 "sub_questions_per_q": (round(sum(r["trace"]["n_sub_questions"] for r in planned)
                                               / len(planned), 2) if planned else None),
+                "checks_per_q": (round(sum(r["trace"]["n_checks"] for r in looped) / len(looped), 2)
+                                 if looped else None),
+                "expansion_hops_per_q": (round(sum(r["trace"]["n_expansion_hops"] for r in looped)
+                                               / len(looped), 2) if looped else None),
             })
     return out
 
@@ -217,18 +223,40 @@ def run_config(system: str, k: int = config.FINAL_K, retrieval_only: bool = Fals
     return cfg
 
 
+def roles(system: str) -> dict:
+    """Provider and model for every LLM role this system uses."""
+    from llm import provider_of
+
+    used = {"answer": config.LLM_MODEL, "judge": config.JUDGE_MODEL}
+    if system in ("agent", "phase5"):
+        used["planner"] = config.PLANNER_MODEL
+    if system == "phase5":
+        used["sufficiency"] = config.SUFFICIENCY_MODEL
+    return {role: {"provider": provider_of(m), "model": m} for role, m in used.items()}
+
+
+def answer_model(cfg: dict) -> str:
+    """Answer model of a saved run config (older configs only have "llm")."""
+    return (cfg.get("roles") or {}).get("answer", {}).get("model") or cfg.get("llm")
+
+
 def _base_config(system: str) -> dict:
-    return {"system": system, "llm": config.LLM_MODEL, "reasoning_effort": config.REASONING_EFFORT,
+    cfg = {"system": system, "roles": roles(system), "llm": config.LLM_MODEL, "reasoning_effort": config.REASONING_EFFORT,
             "judge": config.JUDGE_MODEL, "judge_reasoning_effort": config.JUDGE_REASONING_EFFORT,
             "embed": config.EMBED_MODEL_HUB, "rerank": config.RERANK_MODEL_HUB, "k": config.FINAL_K,
             "rerank_max_length": config.RERANK_MAX_LENGTH,
             "prompt_token_budget": config.PROMPT_TOKEN_BUDGET,
             "judge_prompts": hashlib.sha1((JUDGE_CORRECTNESS + JUDGE_CITATIONS).encode()).hexdigest()[:10]}
+    if system == "phase5":
+        import agent
+        cfg["agent_prompts"] = hashlib.sha1((agent.PLANNER + agent.SUFFICIENCY).encode()).hexdigest()[:10]
+        cfg["max_hops"] = agent.MAX_HOPS
+    return cfg
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--system", default="baseline", choices=["baseline", "agent"])
+    ap.add_argument("--system", default="baseline", choices=["baseline", "agent", "phase5"])
     ap.add_argument("--limit", type=int)
     ap.add_argument("--reviewed-only", action="store_true")
     ap.add_argument("--name", help="run folder name (default: <system>-<timestamp>); "
@@ -243,7 +271,12 @@ def main() -> None:
                     help="with --rejudge-citations: re-judge every row, not only changed pairings")
     ap.add_argument("--rejudge-correctness", metavar="RUN_DIR",
                     help="re-judge correctness of saved answers against the current official answers (with --qids)")
-    ap.add_argument("--qids", help="comma-separated qids for --rejudge-correctness")
+    ap.add_argument("--qids", help="comma-separated qids for --rejudge-correctness, or all")
+    ap.add_argument("--rejudge-all", metavar="RUN_DIR",
+                    help="re-judge correctness + citations of every row with the current judge; resumable")
+    ap.add_argument("--derive-phase4", nargs=2, metavar=("PHASE5_RUN", "NEW_RUN"),
+                    help="write a retrieval-only Phase 4 run from a phase5 run's pre-loop retrieval "
+                         "(same plan, no LLM calls)")
     ap.add_argument("--compare", nargs=2, metavar=("BASE_RUN", "NEW_RUN"),
                     help="per-type deltas between two run folders (names under data/eval/runs)")
     args = ap.parse_args()
@@ -252,6 +285,12 @@ def main() -> None:
         return
     if args.compare:
         compare(*args.compare)
+        return
+    if args.derive_phase4:
+        derive_phase4(*args.derive_phase4)
+        return
+    if args.rejudge_all:
+        rejudge_all(Path(args.rejudge_all))
         return
     if args.rejudge_correctness:
         rejudge_correctness(Path(args.rejudge_correctness), (args.qids or "").split(","))
@@ -321,6 +360,7 @@ def main() -> None:
                     "answer": res["answer"], "raw_answer": res.get("raw_answer"),
                     "sources_sent": res.get("sources_sent"),
                     "citation_verdicts": cit.get("verdicts"), "trace": res.get("trace"),
+                    "judge_model": None if args.retrieval_only else config.JUDGE_MODEL,
                 }
                 rows.append(row)
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -382,6 +422,7 @@ def rejudge_citations(run_dir: Path, everything: bool = False) -> None:
         if pairs == r["citation_pairs"] and not everything:
             continue                            # pairing unchanged: keep the saved verdicts
         cit = judge_citations(r["raw_answer"], sources)
+        r["judge_model_citations"] = config.JUDGE_MODEL
         print(f"  {r['qid']}: cites {r['citation_supported']}/{r['citation_pairs']} -> "
               f"{cit['supported']}/{cit['pairs']}")
         r["citation_pairs"], r["citation_supported"] = cit["pairs"], cit["supported"]
@@ -400,11 +441,67 @@ def rejudge_correctness(run_dir: Path, qids: list[str]) -> None:
     path = run_dir / "results.jsonl"
     rows = [json.loads(l) for l in path.open(encoding="utf-8")]
     for r in rows:
-        if r["qid"] not in qids or not r.get("answer"):
+        if (qids != ["all"] and r["qid"] not in qids) or not r.get("answer"):
             continue
         corr = judge_correctness(gold[r["qid"]], r["answer"])
+        r["judge_model_correctness"] = config.JUDGE_MODEL
         print(f"  {r['qid']}: correct {r['correctness']} -> {corr['score']}  ({corr['reason'][:100]})")
         r["correctness"], r["correctness_reason"] = corr["score"], corr["reason"]
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
+        tmp.replace(path)
+    write_metrics(run_dir, rows)
+
+
+def rejudge_all(run_dir: Path) -> None:
+    """Re-judge correctness and citations of every saved row with the current JUDGE_MODEL.
+    Rows record their judge, so an interrupted re-judge resumes where it stopped; the run's
+    config switches to the new judge only when every answered row has been re-judged."""
+    run_dir = run_dir if run_dir.is_dir() else RUNS_DIR / run_dir
+    path = run_dir / "results.jsonl"
+    rows = [json.loads(l) for l in path.open(encoding="utf-8")]
+    todo_c = [r["qid"] for r in rows if r.get("answer") and r.get("judge_model_correctness") != config.JUDGE_MODEL
+              and r.get("judge_model") != config.JUDGE_MODEL]
+    print(f"{run_dir.name}: correctness to re-judge {len(todo_c)}")
+    if todo_c:
+        rejudge_correctness(run_dir, todo_c)
+    rows = [json.loads(l) for l in path.open(encoding="utf-8")]
+    if any(r.get("raw_answer") and r.get("judge_model_citations") != config.JUDGE_MODEL
+           and r.get("judge_model") != config.JUDGE_MODEL for r in rows):
+        _rejudge_citations_not_by(run_dir, config.JUDGE_MODEL)
+    rows = [json.loads(l) for l in path.open(encoding="utf-8")]
+    stale = [r["qid"] for r in rows if r.get("answer") and r.get("judge_model") != config.JUDGE_MODEL and
+             (r.get("judge_model_correctness") != config.JUDGE_MODEL or
+              (r.get("raw_answer") and r.get("judge_model_citations") != config.JUDGE_MODEL))]
+    if stale:
+        print(f"not finished: {stale} still use the old judge; run again to resume")
+        return
+    for r in rows:
+        if r.get("answer"):
+            r["judge_model"] = config.JUDGE_MODEL
+    path.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
+    cfg_path = run_dir / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    old = {k: cfg.get(k) for k in ("judge", "judge_reasoning_effort", "judge_prompts")}
+    cfg.update({"judge": config.JUDGE_MODEL, "judge_reasoning_effort": config.JUDGE_REASONING_EFFORT,
+                "judge_prompts": _base_config(cfg["system"])["judge_prompts"], "roles": roles(cfg["system"]),
+                "rejudged_from": old})
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    print(f"all rows re-judged with {config.JUDGE_MODEL}; config updated (old judge kept under rejudged_from)")
+
+
+def _rejudge_citations_not_by(run_dir: Path, judge: str) -> None:
+    chunks_meta = {c["chunk_id"]: c for c in _load_chunk_meta()}
+    path = run_dir / "results.jsonl"
+    rows = [json.loads(l) for l in path.open(encoding="utf-8")]
+    for r in rows:
+        if not r.get("raw_answer") or r.get("judge_model_citations") == judge or r.get("judge_model") == judge:
+            continue
+        sources = [chunks_meta[c] for c in r.get("sources_sent") or r["retrieved"]]
+        cit = judge_citations(r["raw_answer"], sources)
+        print(f"  {r['qid']}: cites {r['citation_supported']}/{r['citation_pairs']} -> {cit['supported']}/{cit['pairs']}")
+        r["citation_pairs"], r["citation_supported"] = cit["pairs"], cit["supported"]
+        r["citation_verdicts"], r["judge_model_citations"] = cit.get("verdicts"), judge
         tmp = path.with_suffix(".tmp")
         tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
         tmp.replace(path)
@@ -433,7 +530,10 @@ def compare(base: str, new: str) -> list[dict]:
         path = Path(name) if Path(name).is_dir() else RUNS_DIR / name
         return path, {r["qid"]: r for r in (json.loads(l) for l in (path / "results.jsonl").open(encoding="utf-8"))}
 
-    (_, a), (new_dir, b) = load(base), load(new)
+    (base_dir, a), (new_dir, b) = load(base), load(new)
+    ma, mb = (answer_model(json.loads((d / "config.json").read_text(encoding="utf-8"))) for d in (base_dir, new_dir))
+    if ma != mb:
+        raise SystemExit(f"Refusing to compare: answer model differs ({base}: {ma}, {new}: {mb}).")
     common = sorted(set(a) & set(b))
     sa = {(s["subset"], s["type"]): s for s in summarize([a[q] for q in common])}
     sb = {(s["subset"], s["type"]): s for s in summarize([b[q] for q in common])}
@@ -470,6 +570,30 @@ def compare(base: str, new: str) -> list[dict]:
     if composed and cross and single:
         print(phase4_verdict(composed, cross, single))
     return rows
+
+
+def derive_phase4(src: str, dst: str) -> None:
+    """Phase 4 recall from a phase5 run: its retrieval before the sufficiency loop (the same
+    planner output), so phase4 vs phase5 isolates what the loop adds."""
+    src_dir = Path(src) if Path(src).is_dir() else RUNS_DIR / src
+    dst_dir = Path(dst) if Path(dst).is_dir() else RUNS_DIR / dst
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    cfg = json.loads((src_dir / "config.json").read_text(encoding="utf-8"))
+    cfg.update({"system": "agent", "derived_from": src_dir.name, "retrieval_only": True})
+    (dst_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    rows = []
+    for r in (json.loads(l) for l in (src_dir / "results.jsonl").open(encoding="utf-8")):
+        tr = dict(r.get("trace") or {})
+        if "phase4_retrieved" not in tr:
+            continue
+        loop_keys = ("hops", "n_checks", "n_expansion_hops", "nodes_followed", "rewrites", "all_covered", "loop_tokens")
+        rows.append({**r, "retrieved": tr.pop("phase4_retrieved"),
+                     "trace": {k: v for k, v in tr.items() if k not in loop_keys},
+                     "tokens": tr.get("plan_tokens", 0), "answer": None, "raw_answer": None,
+                     "correctness": None, "citation_pairs": 0, "citation_supported": 0})
+    (dst_dir / "results.jsonl").write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows),
+                                          encoding="utf-8")
+    rescore(dst_dir)
 
 
 def _load_chunk_meta() -> list[dict]:

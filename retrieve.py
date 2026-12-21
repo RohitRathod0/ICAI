@@ -103,6 +103,27 @@ class Retriever:
         ranked.sort()
         return [cid for _, cid in ranked[:n]]
 
+    def rerank(self, query: str, chunk_ids: list[str], pre_n: int = config.RERANK_TOP_N) -> list[dict]:
+        """Cross-encoder ranking of given chunks (e.g. from a reference node). Above pre_n
+        candidates, keep the pre_n with the best BM25 score for the query first."""
+        ids = [c for c in dict.fromkeys(chunk_ids) if c in self.chunks]
+        if len(ids) > pre_n:
+            toks = bm25_tokens(query)
+            bm = {}
+            for idx in self.bm25.values():
+                pos = {cid: i for i, cid in enumerate(idx["ids"])}
+                wanted = [c for c in ids if c in pos]
+                if wanted:
+                    scores = idx["bm25"].get_batch_scores(toks, [pos[c] for c in wanted])
+                    bm.update(zip(wanted, scores))
+            ids = sorted(ids, key=lambda c: -bm.get(c, 0.0))[:pre_n]
+        if not ids:
+            return []
+        scores = self.reranker.predict([(query, clean_text(self.chunks[c])) for c in ids],
+                                       batch_size=8, show_progress_bar=False)
+        return [{**self.chunks[c], "rerank_score": float(sc)}
+                for sc, c in sorted(zip(scores, ids), key=lambda x: -x[0])]
+
     # -- public API ----------------------------------------------------------
     def retrieve(self, query: str, filters: dict | None = None, k: int = config.FINAL_K,
                  trace: dict | None = None) -> list[dict]:

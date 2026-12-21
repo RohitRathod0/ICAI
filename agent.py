@@ -9,7 +9,11 @@
      MAX_PER_DOC chunks per doc, FINAL_K chunks in all (the baseline's budget).
   4. Answer: the baseline's answer step, unchanged, so only retrieval differs.
 
-The sufficiency check, reference expansion and hop cap are Phase 5.
+Phase 5 (run(..., loop=True)): after step 3, a sufficiency check marks each sub-question
+covered or missing (with the technical term it needs). A missing sub-question first follows
+reference nodes (refs.py) found in its chunks; if that adds nothing, its rewritten technical
+query is retrieved instead. At most MAX_HOPS rounds, then the same merge to FINAL_K and the
+same answer step.
 
 Usage:
     python agent.py "question" [--json]
@@ -26,6 +30,9 @@ from answer import generate
 
 LEVELS = ("CA Inter", "CA Final")
 MAX_SUBQ = 4
+MAX_HOPS = 3                 # Phase 5: expansion rounds after the Phase 4 retrieval
+MAX_NODES_PER_HOP = 2        # reference nodes followed per missing sub-question per hop
+SNIPPET_CHARS = 700          # chunk text shown to the sufficiency check
 
 PLANNER = """You plan retrieval for questions about ICAI CA study material (CA Inter and CA Final).
 Split the question into 1 to {max_subq} self-contained sub-questions, one per distinct concept, provision, standard or computation step the answer needs. A question about one concept stays as one sub-question; do not pad. Each sub-question must be answerable on its own: repeat the needed facts (names, amounts, the standard or section) instead of saying "it" or "the above".
@@ -68,7 +75,8 @@ def _clean_plan(raw: dict, question: str, catalog: dict[str, set[str]]) -> list[
 def plan(question: str, catalog: dict[str, set[str]]) -> tuple[list[dict], dict]:
     cat_txt = "\n".join(f"- {lvl}: " + "; ".join(sorted(subs)) for lvl, subs in sorted(catalog.items()))
     resp = llm.chat([{"role": "system", "content": PLANNER.format(max_subq=MAX_SUBQ, catalog=cat_txt)},
-                     {"role": "user", "content": question}], json_mode=True, max_tokens=3000)
+                     {"role": "user", "content": question}], model=config.PLANNER_MODEL,
+                    json_mode=True, max_tokens=3000)
     try:
         raw = json.loads(resp["text"])
     except json.JSONDecodeError:
@@ -107,6 +115,77 @@ def retrieve_sub(retriever, sub: dict, k: int) -> tuple[list[dict], dict]:
     return hits, trace
 
 
+SUFFICIENCY = """You check whether retrieved ICAI study-material excerpts are enough to answer each sub-question of a CA exam question.
+For each sub-question decide "covered": true only if its excerpts state the rule, provision, standard or method the sub-question needs (the excerpts need not contain the question's own names or figures).
+When not covered, give:
+- "missing": the legal or accounting concept that is needed, in the technical vocabulary the study material would use, naming the section, rule or standard when you know it (e.g. "double jeopardy - section 26 of the General Clauses Act"; "capitalisation of borrowing costs - AS 16").
+- "rewrite": a short search query in that technical vocabulary, without the scenario's names or amounts.
+Return JSON: {"sub_questions": [{"i": 1, "covered": true, "missing": "", "rewrite": ""}]}"""
+
+
+def _snippet(c: dict) -> str:
+    head = " > ".join(c.get("heading_path") or [])
+    return f"({c['doc_id']}{' | ' + head if head else ''}) {c['text'][:SNIPPET_CHARS]}"
+
+
+def check_sufficiency(question: str, subs: list[dict], rankings: list[list[dict]], show: int) -> tuple[list[dict], dict]:
+    """One LLM call: covered / missing + technical term, per sub-question."""
+    parts = [f"Question:\n{question}\n"]
+    for i, (sub, rank) in enumerate(zip(subs, rankings), 1):
+        ev = "\n".join(f"  [{i}.{j}] {_snippet(c)}" for j, c in enumerate(rank[:show], 1)) or "  (no excerpts)"
+        parts.append(f"Sub-question {i}: {sub['query']}\nExcerpts:\n{ev}\n")
+    resp = llm.chat([{"role": "system", "content": SUFFICIENCY}, {"role": "user", "content": "\n".join(parts)}],
+                    model=config.SUFFICIENCY_MODEL, json_mode=True, max_tokens=3000)
+    try:
+        raw = json.loads(resp["text"]).get("sub_questions") or []
+    except (json.JSONDecodeError, AttributeError):
+        raw = None
+    out = []
+    for i in range(1, len(subs) + 1):
+        v = next((x for x in (raw or []) if isinstance(x, dict) and x.get("i") == i), None)
+        if v is None:   # unparsable or missing verdict: treat as covered, so the loop stops
+            out.append({"i": i, "covered": True, "missing": "", "rewrite": "", "parsed": False})
+        else:
+            out.append({"i": i, "covered": bool(v.get("covered")), "missing": str(v.get("missing") or ""),
+                        "rewrite": str(v.get("rewrite") or ""), "parsed": True})
+    return out, resp
+
+
+def _interleave(new: list[dict], old: list[dict]) -> list[dict]:
+    """new[0], old[0], new[1], old[1], ... without duplicates: new evidence moves up
+    without pushing out what the sub-question already had."""
+    out, seen = [], set()
+    for pair in zip(new + [None] * len(old), old + [None] * len(new)):
+        for c in pair:
+            if c is not None and c["chunk_id"] not in seen:
+                seen.add(c["chunk_id"])
+                out.append(c)
+    return out
+
+
+def expand_sub(retriever, sub: dict, rank: list[dict], verdict: dict, followed: set[str],
+               show: int, keep) -> tuple[list[dict], list[str]]:
+    """Follow up to MAX_NODES_PER_HOP unfollowed reference nodes found in the sub-question's
+    chunks; keep expanded chunks the reranker puts above the weakest shown chunk."""
+    import refs
+
+    nodes = [n for n in refs.nodes_of([c["chunk_id"] for c in rank]) if n not in followed]
+    hint = (verdict["missing"] + " " + verdict["rewrite"]).lower()
+    nodes.sort(key=lambda n: n.split(" s.")[-1].split(" r.")[-1].lower() not in hint)  # named ones first
+    nodes = nodes[:MAX_NODES_PER_HOP]
+    if not nodes:
+        return [], []
+    followed.update(nodes)
+    have = {c["chunk_id"] for c in rank}
+    cands = [c for n in nodes for c in refs.expand(n, have)]
+    shown = [c["chunk_id"] for c in rank[:show]]
+    query = verdict["rewrite"] or sub["query"]
+    ranked = [c for c in retriever.rerank(query, shown + cands) if keep(c)]
+    cut = max((i for i, c in enumerate(ranked) if c["chunk_id"] in shown), default=len(ranked))
+    added = [c for c in ranked[:cut] if c["chunk_id"] not in have][:show]
+    return added, nodes
+
+
 def merge(rankings: list[list[dict]], k: int) -> list[dict]:
     """Round-robin over the rankings, deduplicated, at most MAX_PER_DOC per doc."""
     out, seen, per_doc = [], set(), {}
@@ -125,44 +204,101 @@ def merge(rankings: list[list[dict]], k: int) -> list[dict]:
     return out
 
 
-def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = True) -> dict:
-    """answer=False stops after retrieval (planner call only): for cheap recall runs."""
+def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = True,
+        loop: bool = False) -> dict:
+    """answer=False stops after retrieval (planner/sufficiency calls only): for cheap recall runs.
+    loop=True adds the Phase 5 sufficiency loop after the Phase 4 retrieval."""
     from retrieve import Retriever
 
     retriever = retriever or Retriever(("study",))
     t0 = time.time()
     subs, plan_resp = plan(question, subject_catalog(retriever.chunks))
-    rankings, sub_traces = [], []
+    rankings, sub_traces, keeps = [], [], []
     for sub in subs:
         hits, tr = retrieve_sub(retriever, sub, k)
         rankings.append(hits)
         sub_traces.append({**sub, "retrieval": tr})
+        other = {"AS": "Ind AS", "Ind AS": "AS"}.get(sub["framework"])
+        keeps.append(lambda c, other=other: not other or c.get("framework") != other)
     chunks = merge(rankings, k)
     plan_tokens = plan_resp["prompt_tokens"] + plan_resp["completion_tokens"]
     trace = {"plan": sub_traces, "n_sub_questions": len(subs), "plan_fallback": plan_resp["fallback"],
              "plan_tokens": plan_tokens, "plan_seconds": plan_resp["seconds"]}
+    loop_tokens = 0
+    if loop:
+        trace["phase4_retrieved"] = [c["chunk_id"] for c in chunks]
+        rankings, loop_trace, loop_tokens = sufficiency_loop(question, subs, rankings, retriever, k, keeps)
+        trace.update(loop_trace)
+        chunks = merge(rankings, k)
     if not answer:
         return {"question": question, "answer": None, "raw_answer": None, "sources_sent": None,
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace,
-                "tokens": plan_tokens, "seconds": round(time.time() - t0, 2)}
+                "tokens": plan_tokens + loop_tokens, "seconds": round(time.time() - t0, 2)}
     out = generate(question, chunks)
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
         "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
                   "retried_truncated": out["retried_truncated"]},
-        "tokens": plan_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
+        "tokens": plan_tokens + loop_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })
     return out
+
+
+def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]], retriever, k: int,
+                     keeps: list) -> tuple[list[list[dict]], dict, int]:
+    """Check -> expand/rewrite missing sub-questions, at most MAX_HOPS rounds."""
+    show = max(2, min(4, k // len(subs)))        # about what each sub-question gets in the merge
+    followed: set[str] = set()
+    used_rewrites: set[str] = set()
+    hops, tokens = [], 0
+    verdicts = None
+    for hop in range(1, MAX_HOPS + 1):
+        verdicts, resp = check_sufficiency(question, subs, rankings, show)
+        tokens += resp["prompt_tokens"] + resp["completion_tokens"]
+        missing = [v for v in verdicts if not v["covered"]]
+        entry = {"hop": hop, "coverage": verdicts, "actions": []}
+        hops.append(entry)
+        if not missing:
+            break
+        for v in missing:
+            i = v["i"] - 1
+            added, nodes = expand_sub(retriever, subs[i], rankings[i], v, followed, show, keeps[i])
+            if added:
+                entry["actions"].append({"sub": v["i"], "kind": "expand", "nodes": nodes,
+                                         "added": [c["chunk_id"] for c in added]})
+            else:
+                q = v["rewrite"].strip()
+                if not q or q.lower() in used_rewrites:
+                    entry["actions"].append({"sub": v["i"], "kind": "none", "nodes": nodes})
+                    continue
+                used_rewrites.add(q.lower())
+                filters = {"level": subs[i]["level"]} if subs[i]["level"] else None
+                have = {c["chunk_id"] for c in rankings[i]}
+                hits = [c for c in retriever.retrieve(q, filters, k) if keeps[i](c) and c["chunk_id"] not in have]
+                added = hits[:show]
+                entry["actions"].append({"sub": v["i"], "kind": "rewrite", "query": q, "nodes": nodes,
+                                         "added": [c["chunk_id"] for c in added]})
+            rankings[i] = _interleave(added, rankings[i])
+        if not any(a.get("added") for a in entry["actions"]):
+            break                                  # nothing new to check: stop early
+    trace = {"hops": hops, "n_checks": len(hops),
+             "n_expansion_hops": sum(bool(h["actions"]) for h in hops),
+             "nodes_followed": sorted(followed),
+             "rewrites": [a["query"] for h in hops for a in h["actions"] if a["kind"] == "rewrite"],
+             "all_covered": bool(verdicts) and all(v["covered"] for v in verdicts) and not hops[-1]["actions"],
+             "loop_tokens": tokens}
+    return rankings, trace, tokens
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("question")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--loop", action="store_true", help="Phase 5 sufficiency loop")
     args = ap.parse_args()
-    out = run(args.question)
+    out = run(args.question, loop=args.loop)
     if args.json:
         print(json.dumps({k: v for k, v in out.items() if k != "llm"}, ensure_ascii=False, indent=2))
         return

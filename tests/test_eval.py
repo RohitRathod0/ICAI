@@ -98,6 +98,7 @@ def test_compare_deltas(tmp_path):
                      ("b", [row("q1", "cross-doc", 1.0), row("q2", "single-doc", 1.0), row("q3", "cross-doc", 0.0)])):
         (tmp_path / name).mkdir()
         (tmp_path / name / "results.jsonl").write_text("\n".join(json.dumps(r) for r in rs), encoding="utf-8")
+        (tmp_path / name / "config.json").write_text(json.dumps({"llm": "openai/gpt-oss-120b"}), encoding="utf-8")
     out = {(r["subset"], r["type"]): r for r in compare(str(tmp_path / "a"), str(tmp_path / "b"))}
     assert out[("all", "cross-doc")]["recall_at_k_delta"] == 0.5    # q3 ignored: not in both runs
     assert out[("all", "single-doc")]["recall_at_k_delta"] == 0.0
@@ -127,3 +128,48 @@ def test_recall_alternative_gold_slot():
     assert retrieval_recall(alt, retrieved, CAT, CHUNKS) == (1.0, True)
     assert retrieval_recall([*alt, "inter-aa-ch10-u1"], retrieved, CAT, CHUNKS) == (0.5, False)
     assert retrieval_recall(["inter-law-ch1"], retrieved, CAT, CHUNKS) == (0.0, False)
+
+
+def test_compare_refuses_different_answer_models(tmp_path):
+    import pytest
+    from eval import compare
+    for name, cfg in (("a", {"llm": "openai/gpt-oss-120b"}),
+                      ("b", {"roles": {"answer": {"provider": "gemini", "model": "gemini-3.8-flash"}}})):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "results.jsonl").write_text("", encoding="utf-8")
+        (tmp_path / name / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(SystemExit, match="answer model differs"):
+        compare(str(tmp_path / "a"), str(tmp_path / "b"))
+
+
+def test_rejudge_all_switches_config_only_when_every_row_is_done(tmp_path, monkeypatch):
+    import config
+    import eval as ev
+    rows = [{"qid": q, "type": "single-doc", "recall": 1.0, "all_gold_hit": True, "correctness": 0.5,
+             "citation_pairs": 1, "citation_supported": 0, "tokens": 1, "seconds": 1.0, "trace": {},
+             "answer": "a", "raw_answer": "a [1]", "sources_sent": ["c1"], "retrieved": ["c1"]} for q in ("q1", "q2")]
+    (tmp_path / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    (tmp_path / "config.json").write_text(json.dumps({"system": "baseline", "judge": "old-judge"}), encoding="utf-8")
+    eset = tmp_path / "eval_set.jsonl"
+    eset.write_text("".join(json.dumps({"qid": q, "question": "Q", "official_answer": "A"}) + "\n" for q in ("q1", "q2")))
+    monkeypatch.setattr(ev, "EVAL_SET", eset)
+    monkeypatch.setattr(ev, "_load_chunk_meta", lambda: [{"chunk_id": "c1", "text": "t"}])
+    monkeypatch.setattr(config, "JUDGE_MODEL", "new-judge")
+    calls = {"n": 0}
+
+    def corr(item, ans):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("daily limit")
+        return {"score": 1.0, "reason": "ok"}
+    monkeypatch.setattr(ev, "judge_correctness", corr)
+    monkeypatch.setattr(ev, "judge_citations", lambda raw, src: {"pairs": 1, "supported": 1, "verdicts": []})
+    import pytest
+    with pytest.raises(RuntimeError):
+        ev.rejudge_all(tmp_path)
+    assert json.loads((tmp_path / "config.json").read_text())["judge"] == "old-judge"   # half done: unchanged
+    ev.rejudge_all(tmp_path)                                                               # resume
+    cfg = json.loads((tmp_path / "config.json").read_text())
+    saved = [json.loads(l) for l in (tmp_path / "results.jsonl").read_text().splitlines()]
+    assert cfg["judge"] == "new-judge" and cfg["rejudged_from"]["judge"] == "old-judge"
+    assert calls["n"] == 3 and all(r["judge_model"] == "new-judge" and r["correctness"] == 1.0 for r in saved)
