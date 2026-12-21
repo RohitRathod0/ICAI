@@ -134,3 +134,12 @@ def test_numbered_section_drops_major_label_from_path():
              "4.7 GENERAL BORROWINGS", "Text."]
     segs = chunk.Segmenter("d").feed([(l, 1) for l in lines])
     assert segs[-1].heading_path == ["UNIT 4: ACCOUNTING STANDARD 16", "4.7 GENERAL BORROWINGS"]
+
+
+def test_split_subparts_skips_either_or_alternative():
+    from eval_set import _split_subparts
+    lines = ["(a) Place of supply of travel insurance?", "Or",
+             "(a) Is GST payable on advances?", "(b) Explain composition levy."]
+    parts = _split_subparts(lines)
+    assert parts["a"] == "Place of supply of travel insurance?"
+    assert parts["b"] == "Explain composition levy."

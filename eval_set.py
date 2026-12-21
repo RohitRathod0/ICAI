@@ -54,7 +54,9 @@ def _split_subparts(lines: list[str]) -> dict[str, str]:
     cur, skipping = "", False
     for l in lines:
         m = _SUB_RE.match(l)
-        if m and (m.group(1) == "a" or (cur and ord(m.group(1)) == ord(cur) + 1)):
+        # Accept only the first "(a)" or the next letter: a second "(a)" after "Or" is the
+        # alternative question (EITHER/OR pair) and stays skipped with it.
+        if m and ((m.group(1) == "a" and not cur) or (cur and ord(m.group(1)) == ord(cur) + 1)):
             cur, skipping = m.group(1), False
             l = l[m.end():]
         elif l.strip().upper() == "OR":
