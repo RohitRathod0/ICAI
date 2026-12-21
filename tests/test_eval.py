@@ -18,9 +18,14 @@ CHUNKS = {
 }
 
 
-def test_recall_is_chapter_level():
+def test_units_of_one_chapter_are_different_keys():
+    from eval import chapter_key
+    assert chapter_key(CAT["inter-aa-ch10-u1"]) != chapter_key({**CAT["inter-aa-ch10-u1"], "unit": "2"})
     r, all_hit = retrieval_recall(["inter-aa-ch10-u1", "inter-law-ch1"], ["inter-aa-ch10-u2#0001"], CAT, CHUNKS)
-    assert r == 0.5 and not all_hit
+    assert r == 0.0 and not all_hit        # another unit of the same chapter is not a hit
+
+
+def test_recall_is_doc_level():
     r, all_hit = retrieval_recall(["inter-aa-ch2"], ["inter-aa-ch2#0003"], CAT, CHUNKS)
     assert r == 1.0 and all_hit
 

@@ -78,7 +78,9 @@ def make_system(name: str, k: int = config.FINAL_K, retrieval_only: bool = False
 # metrics
 # --------------------------------------------------------------------------
 def chapter_key(meta: dict) -> tuple:
-    return (meta["level"], meta["subject"], meta.get("part") or "", str(meta["chapter"]))
+    """Gold-matching key: the chapter, and the unit when the doc has one (AA ch5 U1 != U4)."""
+    return (meta["level"], meta["subject"], meta.get("part") or "", str(meta["chapter"]),
+            str(meta.get("unit") or ""))
 
 
 def retrieval_recall(gold_docs: list, retrieved: list[str], catalog: dict,
