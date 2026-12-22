@@ -15,6 +15,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
+from contextlib import contextmanager
+from pathlib import Path
 import json
 import pickle
 import time
@@ -52,6 +55,35 @@ def _chroma_where(filters: dict) -> dict | None:
     return conds[0] if len(conds) == 1 else {"$and": conds}
 
 
+MODEL_LOAD_LOCK = config.DATA_DIR / ".model_load.lock"
+LOCK_STALE_S = 600
+
+
+@contextmanager
+def model_load_lock(path: Path = MODEL_LOAD_LOCK, poll: float = 2.0):
+    """Cross-process lock around loading the GPU models, so two eval runs never load them at
+    the same moment (two at once ran out of RAM: "paging file is too small"). A lock older
+    than LOCK_STALE_S is from a dead process and is taken over."""
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - path.stat().st_mtime > LOCK_STALE_S:
+                    path.unlink(missing_ok=True)
+                    continue
+            except FileNotFoundError:
+                continue
+            time.sleep(poll)
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
 class Retriever:
     def __init__(self, collections: tuple[str, ...] = ("study",)):
         self.collections = collections
@@ -65,7 +97,8 @@ class Retriever:
 
     @cached_property
     def embedder(self):
-        return load_embedder()
+        with model_load_lock():
+            return load_embedder()
 
     @cached_property
     def reranker(self):
@@ -74,8 +107,9 @@ class Retriever:
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         kwargs = {"torch_dtype": torch.float16, "device_map": "cuda"} if device == "cuda" else {}
-        return CrossEncoder(config.RERANK_MODEL, max_length=config.RERANK_MAX_LENGTH,
-                            device=device, model_kwargs=kwargs)
+        with model_load_lock():
+            return CrossEncoder(config.RERANK_MODEL, max_length=config.RERANK_MAX_LENGTH,
+                                device=device, model_kwargs=kwargs)
 
     # -- candidate generation ------------------------------------------------
     def _sparse(self, query: str, filters: dict, n: int) -> list[str]:

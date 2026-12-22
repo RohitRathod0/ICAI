@@ -55,7 +55,33 @@ Return JSON: {"verdicts": [{"claim": <claim number>, "source": <source number>, 
 # --------------------------------------------------------------------------
 # systems under test
 # --------------------------------------------------------------------------
-def make_system(name: str, k: int = config.FINAL_K, retrieval_only: bool = False):
+class SavedRetrieval:
+    """Stands in for the Retriever when a run reuses another run's retrieved chunks:
+    chunk text only, no BM25 / dense / reranker models (no GPU)."""
+    def __init__(self, run_dir: Path):
+        from index import load_chunks
+
+        self.chunks = {c["chunk_id"]: c for c in load_chunks()}
+        rows = [json.loads(l) for l in (run_dir / "results.jsonl").open(encoding="utf-8")]
+        items = {json.loads(l)["qid"]: json.loads(l) for l in EVAL_SET.open(encoding="utf-8")}
+        self.by_question = {items[r["qid"]]["question"]: r["retrieved"] for r in rows if r["qid"] in items}
+
+    def retrieve(self, question: str, filters=None, k: int = config.FINAL_K, trace=None) -> list[dict]:
+        if question not in self.by_question:
+            raise KeyError("question not in the reused retrieval run")
+        return [self.chunks[c] for c in self.by_question[question][:k]]
+
+
+def make_system(name: str, k: int = config.FINAL_K, retrieval_only: bool = False,
+                reuse_retrieval: Path | None = None):
+    if reuse_retrieval:
+        if name != "baseline" or retrieval_only:
+            raise SystemExit("--reuse-retrieval is for the baseline answers only")
+        from answer import answer
+
+        retriever = SavedRetrieval(reuse_retrieval)
+        return (lambda q: answer(q, None, k, retriever)), retriever
+
     from retrieve import Retriever
 
     retriever = Retriever(("study",))           # never the Q&A collection
@@ -218,9 +244,12 @@ def summarize(rows: list[dict]) -> list[dict]:
     return out
 
 
-def run_config(system: str, k: int = config.FINAL_K, retrieval_only: bool = False) -> dict:
+def run_config(system: str, k: int = config.FINAL_K, retrieval_only: bool = False,
+               reuse_retrieval: Path | None = None) -> dict:
     """Settings that must not change within a run (checked when a run is resumed)."""
     cfg = _base_config(system)
+    if reuse_retrieval:
+        cfg["reuse_retrieval"] = Path(reuse_retrieval).name
     if k != config.FINAL_K:
         cfg["k"] = k
     if retrieval_only:
@@ -275,6 +304,9 @@ def main() -> None:
                                    "an existing folder is resumed")
     ap.add_argument("--rescore", help="run folder: recompute recall with the current gold, no LLM calls")
     ap.add_argument("-k", type=int, default=config.FINAL_K, help="chunks per question (default FINAL_K)")
+    ap.add_argument("--reuse-retrieval", type=Path,
+                    help="baseline only: take each question's chunks from this run folder instead of "
+                         "retrieving (retrieval is LLM-independent; no GPU)")
     ap.add_argument("--retrieval-only", action="store_true",
                     help="retrieve only: recall without answer or judge calls (agent still plans)")
     ap.add_argument("--rejudge-citations", metavar="RUN_DIR",
@@ -322,7 +354,7 @@ def main() -> None:
     # Checkpointing: results.jsonl is appended one question at a time; a rerun with the
     # same --name skips finished questions, but only if the run settings are unchanged.
     cfg_path, results_path = run_dir / "config.json", run_dir / "results.jsonl"
-    cfg = run_config(args.system, args.k, args.retrieval_only)
+    cfg = run_config(args.system, args.k, args.retrieval_only, args.reuse_retrieval)
     if cfg_path.exists():
         saved = json.loads(cfg_path.read_text(encoding="utf-8"))
         changed = {k: (saved.get(k), v) for k, v in cfg.items() if saved.get(k) != v}
@@ -339,7 +371,7 @@ def main() -> None:
           f"{len(done)} already done, {len(todo)} to run -> {run_dir}")
 
     if todo:
-        system, retriever = make_system(args.system, args.k, args.retrieval_only)
+        system, retriever = make_system(args.system, args.k, args.retrieval_only, args.reuse_retrieval)
         chunks_meta = retriever.chunks           # reuse: no second copy of the chunk data
         with results_path.open("a", encoding="utf-8") as f:
             for n, item in enumerate(todo, len(done) + 1):

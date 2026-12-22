@@ -1,5 +1,7 @@
 """Offline tests for eval.py metric helpers."""
 import json
+
+import pytest
 import sys
 from pathlib import Path
 
@@ -173,3 +175,18 @@ def test_rejudge_all_switches_config_only_when_every_row_is_done(tmp_path, monke
     saved = [json.loads(l) for l in (tmp_path / "results.jsonl").read_text().splitlines()]
     assert cfg["judge"] == "new-judge" and cfg["rejudged_from"]["judge"] == "old-judge"
     assert calls["n"] == 3 and all(r["judge_model"] == "new-judge" and r["correctness"] == 1.0 for r in saved)
+
+
+def test_saved_retrieval_returns_the_run_chunks_in_order(tmp_path, monkeypatch):
+    import eval as ev, index
+    monkeypatch.setattr(index, "load_chunks", lambda: [{"chunk_id": c, "text": c} for c in ("a", "b", "c")])
+    eset = tmp_path / "eval_set.jsonl"
+    eset.write_text(json.dumps({"qid": "q01", "question": "Q one"}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(ev, "EVAL_SET", eset)
+    run = tmp_path / "run"; run.mkdir()
+    (run / "results.jsonl").write_text(json.dumps({"qid": "q01", "retrieved": ["c", "a"]}) + "\n", encoding="utf-8")
+    r = ev.SavedRetrieval(run)
+    assert [c["chunk_id"] for c in r.retrieve("Q one")] == ["c", "a"]
+    with pytest.raises(KeyError):
+        r.retrieve("unknown question")
+    assert ev.run_config("baseline", reuse_retrieval=run)["reuse_retrieval"] == "run"
