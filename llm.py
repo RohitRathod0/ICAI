@@ -1,7 +1,8 @@
 """Thin OpenAI-compatible chat client for Groq, Gemini and OpenRouter that records tokens,
 latency and (OpenRouter) cost.
 
-The provider follows from the model name: "mistral-*" / "ministral-*" / "magistral-*" go to
+The provider follows from the model name: "nvidia/*" (and config.NVIDIA_OTHER_MODELS) go to
+NVIDIA's API catalog, paced NVIDIA_MIN_INTERVAL apart; "mistral-*" / "ministral-*" / "magistral-*" go to
 Mistral (calls paced MISTRAL_MIN_INTERVAL apart for its per-second limit); "or:<model>" goes to OpenRouter pinned to the host
 in config.OPENROUTER_HOSTS with fallbacks disabled; "gemini-*" / "gemma-*" go to Gemini's
 OpenAI-compatible endpoint; everything else to Groq. Same chat() interface for all.
@@ -38,6 +39,8 @@ COST_USD = 0.0          # running OpenRouter cost of this process (eval.py reads
 def provider_of(model: str) -> str:
     if model.startswith("or:"):
         return "openrouter"
+    if model.startswith("nvidia/") or model in config.NVIDIA_OTHER_MODELS:
+        return "nvidia"
     if model.startswith(("mistral-", "ministral-", "magistral-")):
         return "mistral"
     return "gemini" if model.startswith(("gemini", "gemma")) else "groq"
@@ -57,7 +60,12 @@ def client(provider: str = "groq"):
     if provider not in _clients:
         from openai import OpenAI
 
-        if provider == "mistral":
+        if provider == "nvidia":
+            if not config.NVIDIA_API_KEY:
+                raise RuntimeError("No NVIDIA key: set NVIDIA_API_KEY in .env")
+            _clients[provider] = OpenAI(api_key=config.NVIDIA_API_KEY, base_url=config.NVIDIA_BASE_URL,
+                                        max_retries=0, timeout=600)
+        elif provider == "mistral":
             if not config.MISTRAL_API_KEY:
                 raise RuntimeError("No Mistral key: set MISTRAL_API_KEY in .env")
             _clients[provider] = OpenAI(api_key=config.MISTRAL_API_KEY, base_url=config.MISTRAL_BASE_URL,
@@ -98,16 +106,46 @@ def fit_max_tokens(messages: list[dict], max_tokens: int, model: str | None = No
 
 
 # --------------------------------------------------------------------------- Mistral
-_last_mistral_call = 0.0
+_last_call: dict[str, float] = {}
 
 
-def _pace_mistral() -> None:
-    """Keep calls MISTRAL_MIN_INTERVAL apart (Mistral limits requests per second)."""
-    global _last_mistral_call
-    wait = _last_mistral_call + config.MISTRAL_MIN_INTERVAL - time.time()
+def _pace(provider: str) -> None:
+    """Keep this process's calls to a provider MISTRAL_/NVIDIA_MIN_INTERVAL apart."""
+    gap = config.MISTRAL_MIN_INTERVAL if provider == "mistral" else config.NVIDIA_MIN_INTERVAL
+    wait = _last_call.get(provider, 0.0) + gap - time.time()
     if wait > 0:
         time.sleep(wait)
-    _last_mistral_call = time.time()
+    _last_call[provider] = time.time()
+
+
+def _handle_nvidia_error(exc, attempt: int) -> float:
+    """Seconds to wait before retrying, or raise. 402/403 = credits used up or no access;
+    404/410 = model unknown or end-of-life: none is helped by waiting. Every 429 is logged
+    (status, retry-after, body) so the real limit can be read off it."""
+    status = getattr(exc, "status_code", None)
+    if status in (402, 403):
+        raise DailyLimitError(f"NVIDIA {status} (credits or access): {str(exc)[:200]}") from exc
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    if status == 429:
+        _append_limit_log({"provider": "nvidia", "status": 429, "retry_after": headers.get("retry-after"),
+                           "headers": {k: v for k, v in headers.items() if "limit" in k.lower() or "remaining" in k.lower()},
+                           "body": str(exc)[:500]})
+        if "credit" in str(exc).lower():
+            raise DailyLimitError(f"NVIDIA credits used up: {str(exc)[:200]}") from exc
+        try:
+            retry_after = float(headers.get("retry-after", 0))
+        except ValueError:
+            retry_after = 0.0
+        return min(retry_after or 5.0 * 2 ** attempt, 120.0)
+    if status in (408, 500, 502, 503, 504) or status is None:
+        return min(5.0 * 2 ** attempt, 120.0)
+    raise exc
+
+
+def _append_limit_log(rec: dict) -> None:
+    rec = {"time": datetime.now().isoformat(timespec="seconds"), **rec}
+    with LIMITS_LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
 
 
 def _handle_mistral_error(exc, attempt: int) -> float:
@@ -224,6 +262,8 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
     provider = provider_of(model)
     if provider == "groq":
         max_tokens = fit_max_tokens(messages, max_tokens, model)
+    if provider == "nvidia":
+        max_tokens = max(max_tokens, config.NVIDIA_MIN_MAX_TOKENS)
     host = upstream_host(model)
     kwargs = {"model": model[3:] if host else model, "messages": messages, "temperature": 0,
               "max_tokens": max_tokens}
@@ -234,15 +274,15 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
                                              "require_parameters": True},
                                 "reasoning": {"effort": reasoning_effort},
                                 "usage": {"include": True}}
-    elif model.startswith("openai/gpt-oss") or provider == "gemini":
+    elif model.startswith("openai/gpt-oss") or provider in ("gemini", "nvidia"):
         kwargs["reasoning_effort"] = reasoning_effort
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
     t0 = time.time()
     for attempt in range(retries):
         try:
-            if provider == "mistral":
-                _pace_mistral()
+            if provider in ("mistral", "nvidia"):
+                _pace(provider)
             resp = client(provider).chat.completions.create(**kwargs)
             break
         except DailyLimitError:
@@ -250,6 +290,11 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
         except Exception as exc:  # rate limits / transient errors: back off and retry
             if attempt == retries - 1:
                 raise
+            if provider == "nvidia":
+                wait = _handle_nvidia_error(exc, attempt)
+                print(f"[llm] nvidia {getattr(exc, 'status_code', type(exc).__name__)}: retrying in {wait:.0f}s")
+                time.sleep(wait)
+                continue
             if provider == "mistral":
                 wait = _handle_mistral_error(exc, attempt)
                 print(f"[llm] mistral {getattr(exc, 'status_code', type(exc).__name__)}: retrying in {wait:.0f}s")

@@ -94,6 +94,15 @@ LLM_API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", ""
 GEMINI_BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+NVIDIA_BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "")
+# Routed to NVIDIA: every "nvidia/*" model plus these (names that would otherwise go to Groq).
+NVIDIA_OTHER_MODELS = {"qwen/qwen4-35b-a3b", "z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro",
+                       "minimaxai/minimax-m3.1-flash"}
+NVIDIA_MIN_INTERVAL = float(os.environ.get("NVIDIA_MIN_INTERVAL", "1.5"))     # s between calls
+# NVIDIA's reasoning models think before answering (lightning used 520 reasoning tokens on a
+# one-line prompt at effort "low" and ran past 6000 on a citation check): max_tokens is raised to at least this, or the reply is empty.
+NVIDIA_MIN_MAX_TOKENS = 16000
 MISTRAL_BASE_URL = os.environ.get("MISTRAL_BASE_URL", "https://api.mistral.ai/v1")
 MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "")
 MISTRAL_MIN_INTERVAL = float(os.environ.get("MISTRAL_MIN_INTERVAL", "1.0"))   # s between calls (per-second limit)

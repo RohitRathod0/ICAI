@@ -234,3 +234,34 @@ def test_mistral_no_plan_and_monthly_cap_stop(monkeypatch):
     monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
     with pytest.raises(llm.DailyLimitError):
         llm.chat([{"role": "user", "content": "x"}], model="mistral-small-latest")
+
+
+# ---------------------------------------------------------------- NVIDIA provider
+def test_nvidia_routing_effort_and_token_floor(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "NVIDIA_MIN_INTERVAL", 0.0)
+    fake, calls = _client([])
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    assert llm.provider_of("nvidia/nemotron-3.5-lightning-30b-a3b") == "nvidia"
+    assert llm.provider_of("qwen/qwen4-35b-a3b") == "nvidia" and llm.provider_of("qwen/qwen3.8-27b") == "groq"
+    llm.chat([{"role": "user", "content": "x"}], model="nvidia/nemotron-3.5-lightning-30b-a3b",
+             json_mode=True, reasoning_effort="low", max_tokens=1000)
+    kw = calls[0]
+    assert kw["reasoning_effort"] == "low" and kw["response_format"] == {"type": "json_object"}
+    assert kw["max_tokens"] == config.NVIDIA_MIN_MAX_TOKENS
+
+
+def test_nvidia_429_retries_and_logs_402_stops(monkeypatch, tmp_path):
+    import config
+    monkeypatch.setattr(config, "NVIDIA_MIN_INTERVAL", 0.0)
+    monkeypatch.setattr(llm, "LIMITS_LOG", tmp_path / "limits.jsonl")
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    fake, calls = _client([FakeErr(429, "Too Many Requests")])
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    llm.chat([{"role": "user", "content": "x"}], model="nvidia/nemotron-3.5-super-vl-120b-a12b")
+    assert len(calls) == 2 and (tmp_path / "limits.jsonl").exists()
+    fake, calls = _client([FakeErr(402, "Payment required: out of credits")])
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    with pytest.raises(llm.DailyLimitError):
+        llm.chat([{"role": "user", "content": "x"}], model="nvidia/nemotron-3.5-super-vl-120b-a12b")
+    assert len(calls) == 1
