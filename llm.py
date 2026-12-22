@@ -1,7 +1,8 @@
 """Thin OpenAI-compatible chat client for Groq, Gemini and OpenRouter that records tokens,
 latency and (OpenRouter) cost.
 
-The provider follows from the model name: "or:<model>" goes to OpenRouter pinned to the host
+The provider follows from the model name: "mistral-*" / "ministral-*" / "magistral-*" go to
+Mistral (calls paced MISTRAL_MIN_INTERVAL apart for its per-second limit); "or:<model>" goes to OpenRouter pinned to the host
 in config.OPENROUTER_HOSTS with fallbacks disabled; "gemini-*" / "gemma-*" go to Gemini's
 OpenAI-compatible endpoint; everything else to Groq. Same chat() interface for all.
 
@@ -37,6 +38,8 @@ COST_USD = 0.0          # running OpenRouter cost of this process (eval.py reads
 def provider_of(model: str) -> str:
     if model.startswith("or:"):
         return "openrouter"
+    if model.startswith(("mistral-", "ministral-", "magistral-")):
+        return "mistral"
     return "gemini" if model.startswith(("gemini", "gemma")) else "groq"
 
 
@@ -54,7 +57,12 @@ def client(provider: str = "groq"):
     if provider not in _clients:
         from openai import OpenAI
 
-        if provider == "openrouter":
+        if provider == "mistral":
+            if not config.MISTRAL_API_KEY:
+                raise RuntimeError("No Mistral key: set MISTRAL_API_KEY in .env")
+            _clients[provider] = OpenAI(api_key=config.MISTRAL_API_KEY, base_url=config.MISTRAL_BASE_URL,
+                                        max_retries=0, timeout=300)
+        elif provider == "openrouter":
             if not config.OPENROUTER_API_KEY:
                 raise RuntimeError("No OpenRouter key: set OPENROUTER_API_KEY in .env")
             _clients[provider] = OpenAI(api_key=config.OPENROUTER_API_KEY, base_url=config.OPENROUTER_BASE_URL,
@@ -87,6 +95,40 @@ def fit_max_tokens(messages: list[dict], max_tokens: int, model: str | None = No
         return max_tokens
     room = limit - _prompt_tokens(messages) - config.TPM_MARGIN
     return max(min(config.MIN_OUTPUT_TOKENS, limit // 4), min(max_tokens, room))
+
+
+# --------------------------------------------------------------------------- Mistral
+_last_mistral_call = 0.0
+
+
+def _pace_mistral() -> None:
+    """Keep calls MISTRAL_MIN_INTERVAL apart (Mistral limits requests per second)."""
+    global _last_mistral_call
+    wait = _last_mistral_call + config.MISTRAL_MIN_INTERVAL - time.time()
+    if wait > 0:
+        time.sleep(wait)
+    _last_mistral_call = time.time()
+
+
+def _handle_mistral_error(exc, attempt: int) -> float:
+    """Seconds to wait before retrying, or raise. 402 (no API plan / budget) and 403 (model
+    not in this tier) are account settings: waiting won't help. A 429 that names the
+    monthly token limit is the monthly cap: stop."""
+    status = getattr(exc, "status_code", None)
+    if status in (402, 403):
+        raise DailyLimitError(f"Mistral {status}: {str(exc)[:200]}") from exc
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    if status == 429:
+        if headers.get("x-ratelimit-remaining-tokens-month") == "0":
+            raise DailyLimitError(f"Mistral monthly token limit used up: {str(exc)[:200]}") from exc
+        try:
+            retry_after = float(headers.get("retry-after", 0))
+        except ValueError:
+            retry_after = 0.0
+        return min(retry_after or 2.0 * 2 ** attempt, 90.0)
+    if status in (500, 502, 503, 504) or status is None:
+        return min(5.0 * 2 ** attempt, 90.0)
+    raise exc
 
 
 # ------------------------------------------------------------------------ OpenRouter errors
@@ -199,6 +241,8 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
     t0 = time.time()
     for attempt in range(retries):
         try:
+            if provider == "mistral":
+                _pace_mistral()
             resp = client(provider).chat.completions.create(**kwargs)
             break
         except DailyLimitError:
@@ -206,6 +250,11 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
         except Exception as exc:  # rate limits / transient errors: back off and retry
             if attempt == retries - 1:
                 raise
+            if provider == "mistral":
+                wait = _handle_mistral_error(exc, attempt)
+                print(f"[llm] mistral {getattr(exc, 'status_code', type(exc).__name__)}: retrying in {wait:.0f}s")
+                time.sleep(wait)
+                continue
             if provider == "openrouter":
                 wait = _handle_openrouter_error(exc, attempt)
                 print(f"[llm] openrouter {getattr(exc, 'status_code', type(exc).__name__)}: retrying in {wait:.0f}s")

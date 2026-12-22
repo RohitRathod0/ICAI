@@ -201,3 +201,36 @@ def test_roles_record_the_pinned_host(monkeypatch):
     r = ev.roles("baseline")
     assert r["answer"] == {"provider": "openrouter", "model": "or:openai/gpt-oss-120b", "host": "groq"}
     assert r["judge"]["host"] == "groq"
+
+
+# ---------------------------------------------------------------- Mistral provider
+def test_mistral_routing_json_mode_and_429_backoff(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "MISTRAL_MIN_INTERVAL", 0.0)
+    slept = []
+    monkeypatch.setattr(llm.time, "sleep", lambda s: slept.append(s))
+    err = FakeErr(429, "Requests rate limit exceeded")
+    fake, calls = _client([err])
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    out = llm.chat([{"role": "user", "content": "x"}], model="mistral-large-latest", json_mode=True)
+    assert llm.provider_of("mistral-small-latest") == "mistral" and out["provider"] == "mistral"
+    assert len(calls) == 2 and calls[1]["response_format"] == {"type": "json_object"}
+    assert "reasoning_effort" not in calls[1] and slept and slept[0] > 0
+
+
+def test_mistral_no_plan_and_monthly_cap_stop(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "MISTRAL_MIN_INTERVAL", 0.0)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    for err in (FakeErr(402, "You need a subscription"), FakeErr(403, "not available in your tier")):
+        fake, calls = _client([err])
+        monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+        with pytest.raises(llm.DailyLimitError):
+            llm.chat([{"role": "user", "content": "x"}], model="mistral-small-latest")
+        assert len(calls) == 1
+    month = FakeErr(429, "monthly limit")
+    month.response.headers["x-ratelimit-remaining-tokens-month"] = "0"
+    fake, calls = _client([month])
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    with pytest.raises(llm.DailyLimitError):
+        llm.chat([{"role": "user", "content": "x"}], model="mistral-small-latest")
