@@ -201,6 +201,8 @@ def summarize(rows: list[dict]) -> list[dict]:
                                             / max(1, sum(r["citation_pairs"] for r in cites)), 3),
                 "tokens_per_q": round(sum(r["tokens"] for r in rs) / len(rs)),
                 "seconds_per_q": round(sum(r["seconds"] for r in rs) / len(rs), 1),
+                "cost_per_q": (round(sum(r.get("cost_usd") or 0 for r in rs) / len(rs), 5)
+                               if any(r.get("cost_usd") for r in rs) else None),
                 "truncation_retries": sum(bool((r.get("trace") or {}).get("retried_truncated")) for r in rs),
                 "plan_fallback_rate": (round(sum(r["trace"]["plan_fallback"] for r in planned)
                                              / len(planned), 3) if planned else None),
@@ -235,7 +237,14 @@ def roles(system: str) -> dict:
         used["planner"] = config.PLANNER_MODEL
     if system == "phase5":
         used["sufficiency"] = config.SUFFICIENCY_MODEL
-    return {role: {"provider": provider_of(m), "model": m} for role, m in used.items()}
+    from llm import upstream_host
+
+    out = {}
+    for role, m in used.items():
+        out[role] = {"provider": provider_of(m), "model": m}
+        if upstream_host(m):
+            out[role]["host"] = upstream_host(m)
+    return out
 
 
 def answer_model(cfg: dict) -> str:
@@ -334,7 +343,7 @@ def main() -> None:
         chunks_meta = retriever.chunks           # reuse: no second copy of the chunk data
         with results_path.open("a", encoding="utf-8") as f:
             for n, item in enumerate(todo, len(done) + 1):
-                t0 = time.time()
+                t0, c0 = time.time(), llm.COST_USD
                 try:
                     res = system(item["question"])
                     sources = [chunks_meta[c] for c in res.get("sources_sent") or res["retrieved"]]
@@ -359,6 +368,8 @@ def main() -> None:
                     "correctness": corr["score"], "correctness_reason": corr["reason"],
                     "citation_pairs": cit["pairs"], "citation_supported": cit["supported"],
                     "tokens": res["tokens"], "seconds": res["seconds"],
+                    "seconds_with_judge": round(time.time() - t0, 1),
+                    "cost_usd": round(llm.COST_USD - c0, 6) if llm.COST_USD > c0 else None,
                     "retrieved": res["retrieved"], "gold_docs": item["gold_docs"],
                     "answer": res["answer"], "raw_answer": res.get("raw_answer"),
                     "sources_sent": res.get("sources_sent"),

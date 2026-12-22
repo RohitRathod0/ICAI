@@ -138,3 +138,66 @@ def test_400_is_not_retried(monkeypatch):
     with pytest.raises(FakeErr):
         llm.chat([{"role": "user", "content": "x"}], model="allam-2-7b", json_mode=True)
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------- OpenRouter provider
+def _or_client(provider_name="Groq", cost=0.0012, errors=None):
+    calls, errors = [], list(errors or [])
+
+    def create(**kw):
+        calls.append(kw)
+        if errors:
+            raise errors.pop(0)
+        usage = types.SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15, cost=cost)
+        msg = types.SimpleNamespace(content='{"ok": 1}')
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")],
+                                     usage=usage, provider=provider_name)
+    return types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))), calls
+
+
+def test_openrouter_pins_host_without_fallback_and_tracks_cost(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "OPENROUTER_HOSTS", {"openai/gpt-oss-120b": "groq"})
+    fake, calls = _or_client()
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    monkeypatch.setattr(llm, "COST_USD", 0.0)
+    out = llm.chat([{"role": "user", "content": "x"}], model="or:openai/gpt-oss-120b", json_mode=True)
+    kw = calls[0]
+    assert kw["model"] == "openai/gpt-oss-120b" and kw["response_format"] == {"type": "json_object"}
+    assert kw["extra_body"]["provider"] == {"order": ["groq"], "allow_fallbacks": False, "require_parameters": True}
+    assert kw["extra_body"]["reasoning"] == {"effort": config.REASONING_EFFORT} and "reasoning_effort" not in kw
+    assert out["provider"] == "openrouter" and out["host"] == "Groq" and out["cost_usd"] == 0.0012
+    assert llm.COST_USD == 0.0012
+
+
+def test_openrouter_refuses_a_different_host(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "OPENROUTER_HOSTS", {"openai/gpt-oss-120b": "groq"})
+    fake, _ = _or_client(provider_name="DeepInfra")
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    with pytest.raises(RuntimeError, match="not the pinned"):
+        llm.chat([{"role": "user", "content": "x"}], model="or:openai/gpt-oss-120b")
+
+
+def test_openrouter_402_stops_and_429_retries(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "OPENROUTER_HOSTS", {"openai/gpt-oss-20b": "groq"})
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    fake, calls = _or_client(errors=[FakeErr(429, "rate limited")])
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    assert llm.chat([{"role": "user", "content": "x"}], model="or:openai/gpt-oss-20b")["text"] == '{"ok": 1}'
+    assert len(calls) == 2
+    fake, _ = _or_client(errors=[FakeErr(402, "Insufficient credits")])
+    monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
+    with pytest.raises(llm.DailyLimitError):
+        llm.chat([{"role": "user", "content": "x"}], model="or:openai/gpt-oss-20b")
+
+
+def test_roles_record_the_pinned_host(monkeypatch):
+    import config, eval as ev
+    monkeypatch.setattr(config, "OPENROUTER_HOSTS", {"openai/gpt-oss-120b": "groq", "openai/gpt-oss-20b": "groq"})
+    monkeypatch.setattr(config, "LLM_MODEL", "or:openai/gpt-oss-120b")
+    monkeypatch.setattr(config, "JUDGE_MODEL", "or:openai/gpt-oss-20b")
+    r = ev.roles("baseline")
+    assert r["answer"] == {"provider": "openrouter", "model": "or:openai/gpt-oss-120b", "host": "groq"}
+    assert r["judge"]["host"] == "groq"

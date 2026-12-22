@@ -1,7 +1,9 @@
-"""Thin OpenAI-compatible chat client for Groq and Gemini that records tokens and latency.
+"""Thin OpenAI-compatible chat client for Groq, Gemini and OpenRouter that records tokens,
+latency and (OpenRouter) cost.
 
-The provider follows from the model name: "gemini-*" / "gemma-*" go to Gemini's
-OpenAI-compatible endpoint, everything else to Groq. Same chat() interface for both.
+The provider follows from the model name: "or:<model>" goes to OpenRouter pinned to the host
+in config.OPENROUTER_HOSTS with fallbacks disabled; "gemini-*" / "gemma-*" go to Gemini's
+OpenAI-compatible endpoint; everything else to Groq. Same chat() interface for all.
 
 Rate limits:
   Groq   - 413 "tokens per minute": wait out the minute; 429 with retry-after > 120 s is the
@@ -29,15 +31,35 @@ class DailyLimitError(RuntimeError):
     """A per-day quota is used up: retrying today will not help."""
 
 
+COST_USD = 0.0          # running OpenRouter cost of this process (eval.py reads it per question)
+
+
 def provider_of(model: str) -> str:
+    if model.startswith("or:"):
+        return "openrouter"
     return "gemini" if model.startswith(("gemini", "gemma")) else "groq"
+
+
+def upstream_host(model: str) -> str | None:
+    """The pinned OpenRouter host for an "or:" model, else None."""
+    if not model.startswith("or:"):
+        return None
+    name = model[3:]
+    if name not in config.OPENROUTER_HOSTS:
+        raise RuntimeError(f"No pinned OpenRouter host for {name}: add it to config.OPENROUTER_HOSTS")
+    return config.OPENROUTER_HOSTS[name]
 
 
 def client(provider: str = "groq"):
     if provider not in _clients:
         from openai import OpenAI
 
-        if provider == "gemini":
+        if provider == "openrouter":
+            if not config.OPENROUTER_API_KEY:
+                raise RuntimeError("No OpenRouter key: set OPENROUTER_API_KEY in .env")
+            _clients[provider] = OpenAI(api_key=config.OPENROUTER_API_KEY, base_url=config.OPENROUTER_BASE_URL,
+                                        max_retries=0, timeout=300)
+        elif provider == "gemini":
             if not config.GEMINI_API_KEY:
                 raise RuntimeError("No Gemini key: set GEMINI_API_KEY in .env")
             # max_retries=0: the SDK's silent retries would hide 429/503 from our handling
@@ -65,6 +87,23 @@ def fit_max_tokens(messages: list[dict], max_tokens: int, model: str | None = No
         return max_tokens
     room = limit - _prompt_tokens(messages) - config.TPM_MARGIN
     return max(min(config.MIN_OUTPUT_TOKENS, limit // 4), min(max_tokens, room))
+
+
+# ------------------------------------------------------------------------ OpenRouter errors
+def _handle_openrouter_error(exc, attempt: int) -> float:
+    """Seconds to wait before retrying, or raise. 402 = out of credits; 404 with fallbacks
+    off = the pinned host can't serve the request: neither is helped by waiting."""
+    status = getattr(exc, "status_code", None)
+    if status == 402:
+        raise DailyLimitError(f"OpenRouter: out of credits ({str(exc)[:200]})") from exc
+    if status == 429 or status in (408, 500, 502, 503, 504) or status is None:
+        headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+        try:
+            retry_after = float(headers.get("retry-after", 0))
+        except ValueError:
+            retry_after = 0.0
+        return min(retry_after or 5.0 * 2 ** attempt, 120.0)
+    raise exc
 
 
 # ---------------------------------------------------------------------------- Gemini errors
@@ -143,8 +182,17 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
     provider = provider_of(model)
     if provider == "groq":
         max_tokens = fit_max_tokens(messages, max_tokens, model)
-    kwargs = {"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens}
-    if model.startswith("openai/gpt-oss") or provider == "gemini":
+    host = upstream_host(model)
+    kwargs = {"model": model[3:] if host else model, "messages": messages, "temperature": 0,
+              "max_tokens": max_tokens}
+    if host:
+        # One pinned host, no fallback; require_parameters: the host must honour json_mode
+        # and reasoning rather than silently drop them. usage.include returns the cost.
+        kwargs["extra_body"] = {"provider": {"order": [host], "allow_fallbacks": False,
+                                             "require_parameters": True},
+                                "reasoning": {"effort": reasoning_effort},
+                                "usage": {"include": True}}
+    elif model.startswith("openai/gpt-oss") or provider == "gemini":
         kwargs["reasoning_effort"] = reasoning_effort
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
@@ -158,6 +206,11 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
         except Exception as exc:  # rate limits / transient errors: back off and retry
             if attempt == retries - 1:
                 raise
+            if provider == "openrouter":
+                wait = _handle_openrouter_error(exc, attempt)
+                print(f"[llm] openrouter {getattr(exc, 'status_code', type(exc).__name__)}: retrying in {wait:.0f}s")
+                time.sleep(wait)
+                continue
             if provider == "gemini":
                 wait = _handle_gemini_error(exc, attempt, retries)
                 print(f"[llm] gemini {getattr(exc, 'status_code', type(exc).__name__)}: retrying in {wait:.0f}s")
@@ -196,7 +249,17 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
     total = getattr(usage, "total_tokens", 0) or 0
     if provider == "gemini" and total > prompt + completion:
         completion = total - prompt          # Gemini reports thinking tokens only in the total
+    cost, served_by = None, None
+    if host:
+        global COST_USD
+        cost = float(getattr(usage, "cost", None) or (getattr(usage, "model_extra", None) or {}).get("cost") or 0)
+        COST_USD += cost
+        served_by = getattr(resp, "provider", None) or (getattr(resp, "model_extra", None) or {}).get("provider")
+        if served_by and served_by.split("/")[0].lower() != host.split("/")[0].lower():
+            raise RuntimeError(f"OpenRouter served {model} from {served_by}, not the pinned {host}")
     return {
+        "cost_usd": cost,
+        "host": served_by or host,
         "finish_reason": finish,
         "max_tokens": max_tokens,
         "text": resp.choices[0].message.content or "",

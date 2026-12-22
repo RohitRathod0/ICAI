@@ -94,6 +94,12 @@ LLM_API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", ""
 GEMINI_BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+# OpenRouter: a model named "or:<model>" goes through OpenRouter, pinned to ONE upstream host
+# (provider.order=[host], allow_fallbacks=False), so every call of a run hits the same host.
+OPENROUTER_HOSTS = {"openai/gpt-oss-120b": os.environ.get("OR_HOST_120B", "groq"),
+                    "openai/gpt-oss-20b": os.environ.get("OR_HOST_20B", "groq")}
 # Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
 # Gemini, everything else Groq. eval.py records provider + model for every role per run.
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")                 # answer
