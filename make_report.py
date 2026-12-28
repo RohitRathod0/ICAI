@@ -1,0 +1,289 @@
+"""Write the README's Evaluation section from the eval runs.
+
+Reads, for each system, data/eval/runs/<run>/metrics.csv (per type, all and excl_act_mismatch)
+and results.jsonl (gold-count buckets, key questions, improved/regressed when no
+compare_vs_<base>.csv exists). A run with fewer than 50 rows is shown as a placeholder.
+Nothing under data/ is written. The section between the EVAL markers in README.md is replaced.
+
+Usage:
+    python make_report.py                 # rewrite README.md's Evaluation section
+    python make_report.py --print         # print the section instead
+    python make_report.py --runs baseline=baseline-nv phase4=phase4-nv phase5=phase5-nv \
+        --retrieval-runs phase5=phase5-nv-retrieval
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import re
+from pathlib import Path
+
+import config
+
+RUNS_DIR = config.DATA_DIR / "eval" / "runs"
+README = config.PROJECT_DIR / "README.md"
+START, END = "<!-- EVAL:START -->", "<!-- EVAL:END -->"
+N_QUESTIONS = 50
+TYPES = ("single-doc", "cross-doc", "multi-hop", "numerical", "composed", "overall")
+SYSTEMS = ("baseline", "phase4", "phase5")
+LABELS = {"baseline": "Baseline (hybrid, single shot)", "phase4": "Phase 4 (decomposition)",
+          "phase5": "Phase 5 (+ refs / sufficiency loop)"}
+KEY_QUESTIONS = {"q18": "overloaded truck, two laws: needs the double-jeopardy term",
+                 "q14": "long numerical answer (truncation case)",
+                 "q26": "multi-hop chain"}
+DEFAULT_RUNS = {"baseline": "baseline-nv", "phase4": "phase4-nv", "phase5": "phase5-nv"}
+# recall is LLM-answer-independent: a retrieval-only run can stand in until the full run is done
+DEFAULT_RETRIEVAL_RUNS = {"baseline": "baseline-retrieval", "phase4": "phase4-nv",
+                          "phase5": "phase5-nv-retrieval"}
+
+
+# ---------------------------------------------------------------- loading
+def load_rows(run: str | None) -> list[dict]:
+    path = RUNS_DIR / run / "results.jsonl" if run else None
+    if not path or not path.exists():
+        return []
+    with path.open(encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def load_metrics(run: str | None) -> dict[tuple[str, str], dict]:
+    path = RUNS_DIR / run / "metrics.csv" if run else None
+    if not path or not path.exists():
+        return {}
+    with path.open(encoding="utf-8", newline="") as f:
+        return {(r["subset"], r["type"]): r for r in csv.DictReader(f)}
+
+
+def load_compare(run: str | None, base: str | None) -> dict[tuple[str, str], dict]:
+    path = RUNS_DIR / run / f"compare_vs_{base}.csv" if run and base else None
+    if not path or not path.exists():
+        return {}
+    with path.open(encoding="utf-8", newline="") as f:
+        return {(r["subset"], r["type"]): r for r in csv.DictReader(f)}
+
+
+class Run:
+    """One system's numbers: answer metrics from the full run, recall from the full run or,
+    until it finishes, from the retrieval-only run."""
+
+    def __init__(self, system: str, run: str | None, retrieval_run: str | None):
+        self.system, self.run, self.retrieval_run = system, run, retrieval_run
+        self.rows = load_rows(run)
+        self.complete = len(self.rows) >= N_QUESTIONS
+        self.metrics = load_metrics(run) if self.complete else {}
+        if self.complete:
+            self.r_name, self.r_rows, self.r_metrics = run, self.rows, self.metrics
+        else:
+            rr = load_rows(retrieval_run)
+            ok = len(rr) >= N_QUESTIONS
+            self.r_name = retrieval_run if ok else None
+            self.r_rows = rr if ok else []
+            self.r_metrics = load_metrics(retrieval_run) if ok else {}
+        self.answered = self.complete and any(r.get("correctness") is not None for r in self.rows)
+
+    def status(self) -> str:
+        if self.complete:
+            return f"`{self.run}` (50/50)"
+        done = len(self.rows)
+        rr = f"; recall from `{self.r_name}`" if self.r_name else ""
+        return f"`{self.run}` pending ({done}/50){rr}" if self.run else f"no run{rr}"
+
+
+# ---------------------------------------------------------------- formatting
+PENDING = "_pending_"
+
+
+def num(x, digits=2) -> str:
+    if x in (None, "", "None"):
+        return "n/a"
+    try:
+        return f"{float(x):.{digits}f}"
+    except ValueError:
+        return str(x)
+
+
+def table(header: list[str], rows: list[list[str]]) -> str:
+    out = ["| " + " | ".join(header) + " |", "| " + " | ".join("---" for _ in header) + " |"]
+    out += ["| " + " | ".join(r) + " |" for r in rows]
+    return "\n".join(out)
+
+
+def gold_bucket(row: dict) -> str:
+    n = len(row.get("gold_docs") or [])
+    return "3+" if n >= 3 else str(n)
+
+
+def mean(xs: list[float]) -> float | None:
+    return sum(xs) / len(xs) if xs else None
+
+
+# ---------------------------------------------------------------- sections
+def per_type(runs: dict[str, Run], subset: str) -> str:
+    header = ["System", *[t for t in TYPES]]
+    blocks = []
+    for metric, label, source in (("recall_at_k", "Recall@8 (chapter level)", "r"),
+                                  ("all_gold_hit", "All gold docs found", "r"),
+                                  ("correctness", "Answer correctness (judge, 0-1)", "a"),
+                                  ("citation_precision", "Citation precision", "a")):
+        rows = []
+        for s in SYSTEMS:
+            run = runs[s]
+            m = run.r_metrics if source == "r" else (run.metrics if run.answered else {})
+            if not m:
+                why = "retrieval only" if source == "a" and run.r_metrics and s == "phase4" else "pending"
+                rows.append([LABELS[s], *([f"_{why}_"] * len(TYPES))])
+                continue
+            rows.append([LABELS[s], *[num((m.get((subset, t)) or {}).get(metric)) for t in TYPES]])
+        blocks.append(f"**{label}**\n\n" + table(header, rows))
+    n_row = next((r for r in (runs[s].r_metrics for s in SYSTEMS) if r), {})
+    ns = ", ".join(f"{t} {(n_row.get((subset, t)) or {}).get('n', '?')}" for t in TYPES) if n_row else ""
+    return (f"Questions per type: {ns}.\n\n" if ns else "") + "\n\n".join(blocks)
+
+
+def buckets(runs: dict[str, Run]) -> str:
+    header = ["System", "1 gold doc", "2 gold docs", "3+ gold docs"]
+    rows = []
+    for s in SYSTEMS:
+        rr = runs[s].r_rows
+        if not rr:
+            rows.append([LABELS[s], PENDING, PENDING, PENDING])
+            continue
+        cells = []
+        for b in ("1", "2", "3+"):
+            sel = [r for r in rr if gold_bucket(r) == b]
+            cells.append(f"{num(mean([r['recall'] for r in sel]))} / {num(mean([float(r['all_gold_hit']) for r in sel]))} (n={len(sel)})"
+                         if sel else "n/a")
+        rows.append([LABELS[s], *cells])
+    return "Recall@8 / all-gold-found, by how many documents the gold answer needs:\n\n" + table(header, rows)
+
+
+def key_questions(runs: dict[str, Run]) -> str:
+    header = ["Question", *[LABELS[s] for s in SYSTEMS]]
+    rows = []
+    for q, why in KEY_QUESTIONS.items():
+        cells = []
+        for s in SYSTEMS:
+            r = next((x for x in runs[s].r_rows if x["qid"] == q), None)
+            if r is None:
+                cells.append(PENDING)
+                continue
+            full = next((x for x in runs[s].rows if x["qid"] == q), None) if runs[s].answered else None
+            c = f", correct {num(full.get('correctness'), 1)}" if full and full.get("correctness") is not None else ""
+            cells.append(f"recall {num(r['recall'])}{c}")
+        rows.append([f"{q}: {why}", *cells])
+    return table(header, rows)
+
+
+def improved_regressed(runs: dict[str, Run]) -> str:
+    base = runs["baseline"]
+    header = ["vs baseline", "Improved (recall up)", "Regressed (recall down)"]
+    rows = []
+    for s in ("phase4", "phase5"):
+        run = runs[s]
+        csv_rows = load_compare(run.r_name, base.r_name)
+        if csv_rows and ("all", "overall") in csv_rows:
+            imp = ", ".join(json.loads(csv_rows[("all", "overall")]["improved"].replace("'", '"')))
+            reg = ", ".join(json.loads(csv_rows[("all", "overall")]["regressed"].replace("'", '"')))
+        elif run.r_rows and base.r_rows:
+            a = {r["qid"]: r for r in base.r_rows}
+            common = [r for r in run.r_rows if r["qid"] in a]
+            imp = ", ".join(sorted(r["qid"] for r in common if r["recall"] > a[r["qid"]]["recall"]))
+            reg = ", ".join(sorted(r["qid"] for r in common if r["recall"] < a[r["qid"]]["recall"]))
+        else:
+            rows.append([LABELS[s], PENDING, PENDING])
+            continue
+        rows.append([LABELS[s], imp or "none", reg or "none"])
+    return table(header, rows)
+
+
+def costs(runs: dict[str, Run]) -> str:
+    header = ["Run", "Seconds per question", "Tokens per question", "Truncation retries",
+              "Planner fallback rate", "Sufficiency checks per question"]
+    rows = []
+    seen = set()
+    for s in SYSTEMS:
+        for name, m in ((runs[s].run, runs[s].metrics), (runs[s].r_name, runs[s].r_metrics)):
+            if not name or not m or name in seen:
+                continue
+            seen.add(name)
+            o = m.get(("all", "overall"), {})
+            rows.append([f"`{name}`", num(o.get("seconds_per_q"), 0), num(o.get("tokens_per_q"), 0),
+                         num(o.get("truncation_retries"), 0), num(o.get("plan_fallback_rate")),
+                         num(o.get("checks_per_q"))])
+    return table(header, rows) if rows else PENDING
+
+
+def roles(runs: dict[str, Run]) -> str:
+    for s in ("phase5", "baseline"):
+        run = runs[s].run or runs[s].r_name
+        p = RUNS_DIR / run / "config.json" if run else None
+        if p and p.exists():
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            r = cfg.get("roles") or {}
+            if r:
+                parts = [f"{k}: `{(v or {}).get('model', v) if isinstance(v, dict) else v}`" for k, v in r.items()]
+                eff = cfg.get("reasoning_effort")
+                return "Models: " + "; ".join(parts) + (f". Reasoning effort `{eff}`." if eff else ".")
+    return ""
+
+
+def build(runs: dict[str, Run]) -> str:
+    status = "; ".join(f"{s}: {runs[s].status()}" for s in SYSTEMS)
+    parts = [
+        START,
+        "<!-- Generated by make_report.py; edit that script, not this section. -->",
+        f"Runs: {status}.",
+        roles(runs),
+        "Recall is chapter level at k = 8 (a gold document counts as found when a chunk from its "
+        "chapter/unit is retrieved). Correctness is judged 0 / 0.5 / 1 against the official "
+        "answer; citation precision is the share of (claim, cited source) pairs the judge finds "
+        "supported. Phase 4 is derived from Phase 5's pre-loop retrieval (same plan), so it has "
+        "recall only.",
+        "### All 50 questions, per type\n\n" + per_type(runs, "all"),
+        "### Excluding the 3 Act-mismatch questions\n\n" + per_type(runs, "excl_act_mismatch"),
+        "### By number of gold documents\n\n" + buckets(runs),
+        "### Key questions\n\n" + key_questions(runs),
+        "### Improved / regressed questions (recall)\n\n" + improved_regressed(runs),
+        "### Cost and latency\n\n" + costs(runs),
+        END,
+    ]
+    return "\n\n".join(p for p in parts if p)
+
+
+def write_readme(section: str, path: Path = README) -> None:
+    text = path.read_text(encoding="utf-8")
+    if START not in text or END not in text:
+        raise SystemExit(f"{path} has no {START} ... {END} markers")
+    new = re.sub(re.escape(START) + r".*?" + re.escape(END), lambda m: section, text, flags=re.S)
+    path.write_text(new, encoding="utf-8")
+
+
+def _pairs(items: list[str] | None, default: dict) -> dict:
+    out = dict(default)
+    for it in items or []:
+        k, _, v = it.partition("=")
+        if k not in SYSTEMS or not v:
+            raise SystemExit(f"expected system=run with system in {SYSTEMS}, got {it!r}")
+        out[k] = v
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--runs", nargs="*", help="system=run for the full (answer) runs")
+    ap.add_argument("--retrieval-runs", nargs="*", help="system=run for recall until the full run is done")
+    ap.add_argument("--print", action="store_true", help="print instead of writing README.md")
+    args = ap.parse_args()
+    full, retr = _pairs(args.runs, DEFAULT_RUNS), _pairs(args.retrieval_runs, DEFAULT_RETRIEVAL_RUNS)
+    runs = {s: Run(s, full[s], retr[s]) for s in SYSTEMS}
+    section = build(runs)
+    if args.print:
+        print(section)
+    else:
+        write_readme(section)
+        print(f"README.md Evaluation section updated ({'; '.join(runs[s].status() for s in SYSTEMS)})")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,216 @@
+"""Phase 6 - FastAPI app: ask a question, get a cited answer, with live progress.
+
+    POST /ask {"question": "..."}      -> {answer, citations, unverified_refs, trace, seconds}
+    GET  /ask/stream?question=...      -> Server-Sent Events: planning, sub_questions,
+                                          retrieving, sufficiency, following_refs / rewriting,
+                                          answering, then done (the /ask payload) or error
+    GET  /health                       -> system, effort, models per role, retriever state
+    GET  /                             -> static/index.html
+
+The system (baseline | phase4 | phase5) comes from config.APP_SYSTEM (env SYSTEM, default
+phase5) and the reasoning effort from config.REASONING_EFFORT (env REASONING_EFFORT). The
+retrieval models load once at startup; questions run one at a time because they share the GPU.
+
+Run:
+    ./.venv/Scripts/python -m uvicorn app:app --port 8000
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import queue
+import re
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+import agent
+import answer as answer_mod
+import config
+import llm
+
+SYSTEMS = ("baseline", "phase4", "phase5")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+KEEPALIVE_S = 15          # SSE comment sent while a slow LLM call runs, so proxies keep the stream
+
+# Short paper names for citation labels: "Final / FR / Ch 13-U2 / para 5.5".
+SUBJECT_ABBR = {
+    "Financial Reporting": "FR",
+    "Advanced Financial Management": "AFM",
+    "Advanced Auditing, Assurance and Professional Ethics": "Audit",
+    "Direct Tax Laws & International Taxation": "DT",
+    "Indirect Tax Laws": "IDT",
+    "Advanced Accounting": "AA",
+    "Auditing & Ethics": "Audit",
+    "Corporate & Other Laws": "Law",
+    "Cost and Management Accounting": "CMA",
+    "Financial Management and Strategic Management": "FM-SM",
+    "Section A Taxation": "Tax-A",
+    "Section B Taxation": "Tax-B",
+    "Taxation": "Tax",
+}
+
+
+def subject_abbr(subject: str) -> str:
+    if subject in SUBJECT_ABBR:
+        return SUBJECT_ABBR[subject]
+    return "".join(w[0] for w in re.findall(r"[A-Za-z0-9]+", subject) if w[0].isupper() or w[0].isdigit()) or subject
+
+
+def citation_label(chunk: dict) -> str:
+    """answer.citation_tag with the subject abbreviated and no brackets."""
+    return answer_mod.citation_tag({**chunk, "subject": subject_abbr(chunk["subject"])})[1:-1]
+
+
+def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: float) -> dict:
+    """The /ask response from an answer.generate / agent.run result."""
+    citations, label_of = [], {}
+    for c in out["citations"]:
+        chunk = chunks[c["chunk_id"]]
+        label = citation_label(chunk)
+        label_of[c["n"]] = label
+        citations.append({"n": c["n"], "label": label, "chunk_id": c["chunk_id"],
+                          "snippet": chunk["text"][:config.APP_SNIPPET_CHARS]})
+    # [n] -> [label]; the Unverified reference lines go in unverified_refs, not the text
+    text = re.sub(r"\[(\d{1,2})\]", lambda m: f"[{label_of[int(m.group(1))]}]"
+                  if int(m.group(1)) in label_of else m.group(0), out["raw_answer"] or "")
+    trace = {"system": system, **(out.get("trace") or {})}
+    return {"answer": text, "citations": citations, "unverified_refs": list(out.get("ungrounded_refs") or []),
+            "trace": trace, "seconds": round(seconds, 2)}
+
+
+def run_question(question: str, retriever, system: str, progress=None) -> dict:
+    """Answer one question with the chosen system; progress(event) gets the live stages."""
+    emit = progress or (lambda e: None)
+    t0 = time.time()
+    if system == "baseline":
+        emit({"stage": "retrieving", "sub": 1, "of": 1, "query": question})
+        rtrace: dict = {}
+        chunks = retriever.retrieve(question, None, config.FINAL_K, rtrace)
+        emit({"stage": "answering", "n_sources": len(chunks)})
+        out = answer_mod.generate(question, chunks)
+        out["trace"] = {"retrieval": rtrace, "retrieved": [c["chunk_id"] for c in chunks],
+                        "sources_dropped": len(chunks) - len(out["sources_sent"]),
+                        "retried_truncated": out["retried_truncated"], "ungrounded_refs": out["ungrounded_refs"]}
+    else:
+        out = agent.run(question, retriever, loop=(system == "phase5"), progress=emit)
+        out["trace"]["retrieved"] = out["retrieved"]
+    return build_payload(out, retriever.chunks, system, time.time() - t0)
+
+
+def load_retriever():
+    """Build the retriever and load both models now, not on the first request."""
+    from retrieve import Retriever
+
+    r = Retriever(("study",))
+    _ = (r.embedder, r.reranker)     # cached properties: load the GPU models once
+    return r
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def create_app(retriever=None, system: str | None = None) -> FastAPI:
+    """retriever=None loads the real one at startup; tests pass a fake."""
+    system = system or config.APP_SYSTEM
+    if system not in SYSTEMS:
+        raise ValueError(f"SYSTEM must be one of {SYSTEMS}, got {system!r}")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if app.state.retriever is None:
+            app.state.retriever = await asyncio.to_thread(load_retriever)
+        yield
+
+    app = FastAPI(title="ICAI multi-doc RAG", lifespan=lifespan)
+    app.state.retriever = retriever
+    app.state.system = system
+    app.state.lock = threading.Lock()      # one question at a time: the models share one GPU
+
+    def _question(q: str) -> str:
+        q = (q or "").strip()
+        if not q:
+            raise HTTPException(422, "question is empty")
+        return q
+
+    @app.get("/health")
+    def health() -> dict:
+        return {"status": "ok", "system": app.state.system, "reasoning_effort": config.REASONING_EFFORT,
+                "retriever_loaded": app.state.retriever is not None,
+                "busy": app.state.lock.locked(),
+                "models": {"answer": config.LLM_MODEL, "planner": config.PLANNER_MODEL,
+                           "sufficiency": config.SUFFICIENCY_MODEL,
+                           "providers": {r: llm.provider_of(m) for r, m in (
+                               ("answer", config.LLM_MODEL), ("planner", config.PLANNER_MODEL),
+                               ("sufficiency", config.SUFFICIENCY_MODEL))}}}
+
+    @app.post("/ask")
+    def ask(req: AskRequest) -> dict:
+        q = _question(req.question)
+        with app.state.lock:
+            try:
+                return run_question(q, app.state.retriever, app.state.system)
+            except llm.DailyLimitError as exc:
+                raise HTTPException(503, f"LLM provider limit reached: {exc}") from exc
+
+    @app.get("/ask/stream")
+    async def ask_stream(question: str = Query(..., min_length=1, max_length=4000)):
+        q = _question(question)
+        events: queue.Queue = queue.Queue()
+        t0 = time.time()
+
+        def progress(event: dict) -> None:
+            events.put(("progress", {**event, "t": round(time.time() - t0, 1)}))
+
+        def work() -> None:
+            with app.state.lock:
+                progress({"stage": "started", "system": app.state.system})
+                try:
+                    events.put(("done", run_question(q, app.state.retriever, app.state.system, progress)))
+                except Exception as exc:       # reported to the page, not swallowed
+                    events.put(("error", {"stage": "error", "message": f"{type(exc).__name__}: {exc}"[:500]}))
+
+        threading.Thread(target=work, daemon=True).start()
+
+        async def stream():
+            while True:
+                try:
+                    kind, data = await asyncio.to_thread(events.get, True, KEEPALIVE_S)
+                except queue.Empty:
+                    yield ": keep-alive\n\n"
+                    continue
+                if kind == "progress":
+                    yield _sse(data["stage"], data)
+                elif kind == "done":
+                    yield _sse("done", {"stage": "done", "t": round(time.time() - t0, 1), "result": data})
+                    return
+                else:
+                    yield _sse("error", data)
+                    return
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    return app
+
+
+def __getattr__(name: str):
+    """`uvicorn app:app` builds the real app on first access; importing app.py for tests loads nothing."""
+    if name == "app":
+        globals()["app"] = create_app()
+        return globals()["app"]
+    raise AttributeError(name)

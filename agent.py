@@ -212,17 +212,26 @@ def merge(rankings: list[list[dict]], k: int) -> list[dict]:
     return out
 
 
+def _no_progress(event: dict) -> None:
+    pass
+
+
 def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = True,
-        loop: bool = False) -> dict:
+        loop: bool = False, progress=None) -> dict:
     """answer=False stops after retrieval (planner/sufficiency calls only): for cheap recall runs.
-    loop=True adds the Phase 5 sufficiency loop after the Phase 4 retrieval."""
+    loop=True adds the Phase 5 sufficiency loop after the Phase 4 retrieval.
+    progress(event: dict), if given, is called at each stage (the app's live progress stream)."""
     from retrieve import Retriever
 
+    emit = progress or _no_progress
     retriever = retriever or Retriever(("study",))
     t0 = time.time()
+    emit({"stage": "planning"})
     subs, plan_resp = plan(question, subject_catalog(retriever.chunks))
+    emit({"stage": "sub_questions", "sub_questions": subs, "plan_fallback": plan_resp["fallback"]})
     rankings, sub_traces, keeps = [], [], []
-    for sub in subs:
+    for i, sub in enumerate(subs, 1):
+        emit({"stage": "retrieving", "sub": i, "of": len(subs), "query": sub["query"]})
         hits, tr = retrieve_sub(retriever, sub, k)
         rankings.append(hits)
         sub_traces.append({**sub, "retrieval": tr})
@@ -235,13 +244,15 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     loop_tokens = 0
     if loop:
         trace["phase4_retrieved"] = [c["chunk_id"] for c in chunks]
-        rankings, loop_trace, loop_tokens = sufficiency_loop(question, subs, rankings, retriever, k, keeps)
+        rankings, loop_trace, loop_tokens = sufficiency_loop(question, subs, rankings, retriever, k, keeps,
+                                                             progress=emit)
         trace.update(loop_trace)
         chunks = merge(rankings, k)
     if not answer:
         return {"question": question, "answer": None, "raw_answer": None, "sources_sent": None,
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace,
                 "tokens": plan_tokens + loop_tokens, "seconds": round(time.time() - t0, 2)}
+    emit({"stage": "answering", "n_sources": len(chunks)})
     out = generate(question, chunks)
     out.update({
         "question": question,
@@ -256,19 +267,24 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
 
 
 def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]], retriever, k: int,
-                     keeps: list) -> tuple[list[list[dict]], dict, int]:
+                     keeps: list, progress=None) -> tuple[list[list[dict]], dict, int]:
     """Check -> expand/rewrite missing sub-questions, at most MAX_HOPS rounds."""
+    emit = progress or _no_progress
     show = max(2, min(4, k // len(subs)))        # about what each sub-question gets in the merge
     followed: set[str] = set()
     used_rewrites: set[str] = set()
     hops, tokens = [], 0
     verdicts = None
     for hop in range(1, MAX_HOPS + 1):
+        emit({"stage": "sufficiency", "hop": hop, "status": "checking"})
         verdicts, resp = check_sufficiency(question, subs, rankings, show)
         tokens += resp["prompt_tokens"] + resp["completion_tokens"]
         missing = [v for v in verdicts if not v["covered"]]
         entry = {"hop": hop, "coverage": verdicts, "actions": []}
         hops.append(entry)
+        emit({"stage": "sufficiency", "hop": hop, "status": "checked",
+              "covered": [v["i"] for v in verdicts if v["covered"]],
+              "missing": [{"sub": v["i"], "missing": v["missing"]} for v in missing]})
         if not missing:
             break
         for v in missing:
@@ -277,12 +293,15 @@ def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]]
             if added:
                 entry["actions"].append({"sub": v["i"], "kind": "expand", "nodes": nodes,
                                          "added": [c["chunk_id"] for c in added]})
+                emit({"stage": "following_refs", "hop": hop, "sub": v["i"], "nodes": nodes,
+                      "added": len(added)})
             else:
                 q = v["rewrite"].strip()
                 if not q or q.lower() in used_rewrites:
                     entry["actions"].append({"sub": v["i"], "kind": "none", "nodes": nodes})
                     continue
                 used_rewrites.add(q.lower())
+                emit({"stage": "rewriting", "hop": hop, "sub": v["i"], "query": q})
                 filters = {"level": subs[i]["level"]} if subs[i]["level"] else None
                 have = {c["chunk_id"] for c in rankings[i]}
                 hits = [c for c in retriever.retrieve(q, filters, k) if keeps[i](c) and c["chunk_id"] not in have]

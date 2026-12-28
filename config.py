@@ -121,8 +121,12 @@ JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "openai/gpt-oss-20b")              #
 # One reasoning effort for every phase (baseline answer, planner, sufficiency check, final
 # answer), so phase-to-phase gains are not partly an effort change. eval.py records it and
 # refuses to resume a run under a different value.
-REASONING_EFFORT = "medium"
+REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "medium")
 JUDGE_REASONING_EFFORT = "low"
+
+# --- App (app.py) ----------------------------------------------------------
+APP_SYSTEM = os.environ.get("SYSTEM", "phase5")       # baseline | phase4 | phase5
+APP_SNIPPET_CHARS = 600                               # source text shown when a citation chip opens
 
 # --- Chunking --------------------------------------------------------------
 TOKENIZER = "cl100k_base"
