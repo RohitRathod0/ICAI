@@ -1,14 +1,18 @@
 """Phase 6 - FastAPI app: ask a question, get a cited answer, with live progress.
 
     POST /ask {"question": "..."}      -> {answer, citations, unverified_refs, trace, seconds}
-    GET  /ask/stream?question=...      -> Server-Sent Events: planning, sub_questions,
+    GET  /ask/stream?question=...      -> Server-Sent Events: planning, route, sub_questions,
                                           retrieving, sufficiency, following_refs / rewriting,
-                                          answering, then done (the /ask payload) or error
+                                          answering, then done (the /ask payload) or error.
+                                          A "wide" question instead streams breadth_retrieving,
+                                          docs_found, mapping (doc i/N), reducing.
     GET  /health                       -> system, effort, models per role, retriever state
     GET  /                             -> static/index.html
 
 The system (baseline | phase4 | phase5) comes from config.APP_SYSTEM (env SYSTEM, default
-phase5) and the reasoning effort from config.REASONING_EFFORT (env REASONING_EFFORT). The
+phase5) and the reasoning effort from config.REASONING_EFFORT (env REASONING_EFFORT). With
+config.APP_ROUTER (env ROUTER, default on) phase4/phase5 plan with the router, and questions it
+classifies as "wide" take the map-reduce path in wide.py. The
 retrieval models load once at startup; questions run one at a time because they share the GPU.
 
 Run:
@@ -81,10 +85,10 @@ def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: floa
                   if int(m.group(1)) in label_of else m.group(0), out["raw_answer"] or "")
     trace = {"system": system, **(out.get("trace") or {})}
     return {"answer": text, "citations": citations, "unverified_refs": list(out.get("ungrounded_refs") or []),
-            "trace": trace, "seconds": round(seconds, 2)}
+            "coverage": trace.get("coverage"), "trace": trace, "seconds": round(seconds, 2)}
 
 
-def run_question(question: str, retriever, system: str, progress=None) -> dict:
+def run_question(question: str, retriever, system: str, progress=None, router: bool = False) -> dict:
     """Answer one question with the chosen system; progress(event) gets the live stages."""
     emit = progress or (lambda e: None)
     t0 = time.time()
@@ -98,7 +102,7 @@ def run_question(question: str, retriever, system: str, progress=None) -> dict:
                         "sources_dropped": len(chunks) - len(out["sources_sent"]),
                         "retried_truncated": out["retried_truncated"], "ungrounded_refs": out["ungrounded_refs"]}
     else:
-        out = agent.run(question, retriever, loop=(system == "phase5"), progress=emit)
+        out = agent.run(question, retriever, loop=(system == "phase5"), progress=emit, routed=router)
         out["trace"]["retrieved"] = out["retrieved"]
     return build_payload(out, retriever.chunks, system, time.time() - t0)
 
@@ -120,9 +124,10 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def create_app(retriever=None, system: str | None = None) -> FastAPI:
+def create_app(retriever=None, system: str | None = None, router: bool | None = None) -> FastAPI:
     """retriever=None loads the real one at startup; tests pass a fake."""
     system = system or config.APP_SYSTEM
+    router = config.APP_ROUTER if router is None else router
     if system not in SYSTEMS:
         raise ValueError(f"SYSTEM must be one of {SYSTEMS}, got {system!r}")
 
@@ -135,6 +140,7 @@ def create_app(retriever=None, system: str | None = None) -> FastAPI:
     app = FastAPI(title="ICAI multi-doc RAG", lifespan=lifespan)
     app.state.retriever = retriever
     app.state.system = system
+    app.state.router = router
     app.state.lock = threading.Lock()      # one question at a time: the models share one GPU
 
     def _question(q: str) -> str:
@@ -146,6 +152,7 @@ def create_app(retriever=None, system: str | None = None) -> FastAPI:
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok", "system": app.state.system, "reasoning_effort": config.REASONING_EFFORT,
+                "router": app.state.router,
                 "retriever_loaded": app.state.retriever is not None,
                 "busy": app.state.lock.locked(),
                 "models": {"answer": config.LLM_MODEL, "planner": config.PLANNER_MODEL,
@@ -159,7 +166,7 @@ def create_app(retriever=None, system: str | None = None) -> FastAPI:
         q = _question(req.question)
         with app.state.lock:
             try:
-                return run_question(q, app.state.retriever, app.state.system)
+                return run_question(q, app.state.retriever, app.state.system, router=app.state.router)
             except llm.DailyLimitError as exc:
                 raise HTTPException(503, f"LLM provider limit reached: {exc}") from exc
 
@@ -176,7 +183,8 @@ def create_app(retriever=None, system: str | None = None) -> FastAPI:
             with app.state.lock:
                 progress({"stage": "started", "system": app.state.system})
                 try:
-                    events.put(("done", run_question(q, app.state.retriever, app.state.system, progress)))
+                    events.put(("done", run_question(q, app.state.retriever, app.state.system, progress,
+                                                     router=app.state.router)))
                 except Exception as exc:       # reported to the page, not swallowed
                     events.put(("error", {"stage": "error", "message": f"{type(exc).__name__}: {exc}"[:500]}))
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from datetime import datetime
 
@@ -107,15 +108,18 @@ def fit_max_tokens(messages: list[dict], max_tokens: int, model: str | None = No
 
 # --------------------------------------------------------------------------- Mistral
 _last_call: dict[str, float] = {}
+_pace_lock = threading.Lock()
 
 
 def _pace(provider: str) -> None:
-    """Keep this process's calls to a provider MISTRAL_/NVIDIA_MIN_INTERVAL apart."""
+    """Keep this process's calls to a provider MISTRAL_/NVIDIA_MIN_INTERVAL apart, also when
+    several threads call at once (wide.py's map step)."""
     gap = config.MISTRAL_MIN_INTERVAL if provider == "mistral" else config.NVIDIA_MIN_INTERVAL
-    wait = _last_call.get(provider, 0.0) + gap - time.time()
-    if wait > 0:
-        time.sleep(wait)
-    _last_call[provider] = time.time()
+    with _pace_lock:
+        wait = _last_call.get(provider, 0.0) + gap - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _last_call[provider] = time.time()
 
 
 def _handle_nvidia_error(exc, attempt: int) -> float:

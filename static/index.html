@@ -61,6 +61,9 @@
   .tag.ok { background: #e3f4ea; color: var(--ok); }
   .tag.miss { background: var(--amber-bg); color: var(--amber); }
   .hidden { display: none; }
+  .cov { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .cov td { padding: 4px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .cov td.r { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -89,6 +92,11 @@
     <div id="viewer"></div>
     <h3 class="meta" style="margin:14px 0 4px">Sources cited</h3>
     <div id="sources"></div>
+  </section>
+
+  <section class="card hidden" id="coverageCard">
+    <h2>Coverage</h2>
+    <div id="coverage"></div>
   </section>
 
   <section class="card hidden" id="traceCard">
@@ -176,11 +184,29 @@ function toggleSnippet(idx) {
 }
 
 // ---- trace
+// ---- coverage (wide questions): documents used / found but not used
+function renderCoverage(cov) {
+  if (!cov) { $("coverageCard").classList.add("hidden"); return; }
+  const used = cov.used.map((d) => `<tr><td><span class="tag ok">used</span></td><td>${esc(d.label)}</td><td class="r"></td></tr>`);
+  const not = cov.not_used.map((d) => `<tr><td><span class="tag miss">not used</span></td><td>${esc(d.label)}</td><td class="r">${esc(d.reason)}</td></tr>`);
+  $("coverage").innerHTML = `<p class="meta">${cov.used.length} of ${cov.docs_found} documents found were used (${cov.docs_mapped} read).</p>` +
+    `<table class="cov">${used.join("")}${not.join("")}</table>`;
+  $("coverageCard").classList.remove("hidden");
+}
+
 function renderTrace(tr) {
   const parts = [`<p class="meta">System: <strong>${esc(tr.system)}</strong>` +
+    (tr.route ? ` <span class="tag">route: ${esc(tr.route)}</span>` : "") +
     (tr.plan_fallback ? ' <span class="tag miss">planner fallback</span>' : "") +
     (tr.retried_truncated ? ' <span class="tag miss">answer retried with fewer sources</span>' : "") + "</p>"];
-  if (tr.plan) {
+  if (tr.concepts && tr.concepts.length) {
+    parts.push("<h3>Concepts (wide)</h3><ol>" + tr.concepts.map((c) => `<li>${esc(c.query)}</li>`).join("") + "</ol>");
+  }
+  if (tr.wide) {
+    parts.push("<h3>Breadth retrieval</h3><ul>" + tr.wide.concepts.map((c) => `<li>${esc(c.query)}: ` +
+      `${c.hybrid_hits} hybrid hits` + (c.nodes.length ? `, refs ${esc(c.nodes.join(", "))}` : "") + "</li>").join("") + "</ul>");
+  }
+  if (tr.plan && !tr.wide) {
     parts.push("<h3>Sub-questions</h3><ol>" + tr.plan.map((s) => `<li>${esc(s.query)}` +
       (s.level ? `<span class="tag">${esc(s.level)}</span>` : "") +
       (s.subjects || []).map((x) => `<span class="tag">${esc(x)}</span>`).join("") +
@@ -210,6 +236,11 @@ function describe(e) {
     case "following_refs": return `Following references for sub-question ${e.sub}: ${esc(e.nodes.join(", "))} (+${e.added} chunks)`;
     case "rewriting": return `Rewriting sub-question ${e.sub} as <em>${esc(e.query)}</em>`;
     case "answering": return `Writing the answer from ${e.n_sources} sources`;
+    case "route": return `Route: <strong>${esc(e.route)}</strong>` + (e.concepts && e.concepts.length ? ` (${e.concepts.length} concepts)` : "");
+    case "breadth_retrieving": return `Breadth retrieval, concept ${e.concept} of ${e.of}: <em>${esc(e.query)}</em>`;
+    case "docs_found": return `${e.found} documents found; reading the top ${e.mapped}`;
+    case "mapping": return `Read document ${e.done} of ${e.of}` + (e.relevant ? "" : " (not relevant)");
+    case "reducing": return `Writing the answer from ${e.n_extracts} document extracts`;
     case "done": return "Done";
     default: return esc(e.stage);
   }
@@ -235,20 +266,22 @@ function ask() {
   $("ask").disabled = true;
   $("progress").innerHTML = "";
   ["progressCard"].forEach((id) => $(id).classList.remove("hidden"));
-  ["answerCard", "traceCard"].forEach((id) => $(id).classList.add("hidden"));
+  ["answerCard", "traceCard", "coverageCard"].forEach((id) => $(id).classList.add("hidden"));
   $("status").textContent = "Working...";
   started = Date.now();
   $("timer").textContent = "0:00";
   timerId = setInterval(() => { $("timer").textContent = fmt((Date.now() - started) / 1000); }, 500);
 
   es = new EventSource(`/ask/stream?question=${encodeURIComponent(q)}`);
-  ["started", "planning", "sub_questions", "retrieving", "sufficiency", "following_refs", "rewriting", "answering"]
+  ["started", "planning", "route", "sub_questions", "retrieving", "sufficiency", "following_refs", "rewriting", "answering",
+   "breadth_retrieving", "docs_found", "mapping", "reducing"]
     .forEach((name) => es.addEventListener(name, (m) => addStep(JSON.parse(m.data), "active")));
   es.addEventListener("done", (m) => {
     const e = JSON.parse(m.data);
     addStep(e);
     renderAnswer(e.result);
     renderTrace(e.result.trace);
+    renderCoverage(e.result.coverage);
     $("answerCard").classList.remove("hidden");
     $("traceCard").classList.remove("hidden");
     finish(`Answered in ${fmt(e.result.seconds)}.`);

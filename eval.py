@@ -39,7 +39,7 @@ import llm
 from eval_set import CATALOG, EVAL_DIR, EVAL_SET
 
 RUNS_DIR = EVAL_DIR / "runs"
-TYPES = ("single-doc", "cross-doc", "multi-hop", "numerical", "composed", "final-single", "final-composed")
+TYPES = ("single-doc", "cross-doc", "multi-hop", "numerical", "composed", "final-single", "final-composed", "wide")
 
 
 def eval_set_path(run_dir: Path | None = None, override: Path | str | None = None) -> Path:
@@ -114,11 +114,11 @@ def make_system(name: str, k: int = config.FINAL_K, retrieval_only: bool = False
                                "answer": None, "raw_answer": None, "sources_sent": None,
                                "trace": {}, "tokens": 0, "seconds": 0.0}), retriever
         return (lambda q: answer(q, None, k, retriever)), retriever
-    if name in ("agent", "phase5"):
-        from agent import run as agent_run      # Phase 4; phase5 adds the sufficiency loop
+    if name in ("agent", "phase5", "phase6"):
+        from agent import run as agent_run      # Phase 4; phase5 adds the sufficiency loop; phase6 the router
 
-        loop = name == "phase5"
-        return (lambda q: agent_run(q, retriever, k, answer=not retrieval_only, loop=loop)), retriever
+        loop, routed = name in ("phase5", "phase6"), name == "phase6"
+        return (lambda q: agent_run(q, retriever, k, answer=not retrieval_only, loop=loop, routed=routed)), retriever
     raise ValueError(name)
 
 
@@ -288,10 +288,12 @@ def roles(system: str) -> dict:
     from llm import provider_of
 
     used = {"answer": config.LLM_MODEL, "judge": config.JUDGE_MODEL}
-    if system in ("agent", "phase5"):
+    if system in ("agent", "phase5", "phase6"):
         used["planner"] = config.PLANNER_MODEL
-    if system == "phase5":
+    if system in ("phase5", "phase6"):
         used["sufficiency"] = config.SUFFICIENCY_MODEL
+    if system == "phase6":
+        used["wide_map"] = config.WIDE_MAP_MODEL
     from llm import upstream_host
 
     out = {}
@@ -318,12 +320,21 @@ def _base_config(system: str) -> dict:
         import agent
         cfg["agent_prompts"] = hashlib.sha1((agent.PLANNER + agent.SUFFICIENCY).encode()).hexdigest()[:10]
         cfg["max_hops"] = agent.MAX_HOPS
+    if system == "phase6":
+        import agent
+        import wide
+        cfg["agent_prompts"] = hashlib.sha1((agent.ROUTER + agent.SUFFICIENCY + wide.MAP + wide.REDUCE)
+                                            .encode()).hexdigest()[:10]
+        cfg["max_hops"] = agent.MAX_HOPS
+        cfg["wide"] = {"max_docs": config.WIDE_MAX_DOCS, "chunks_per_doc": config.WIDE_CHUNKS_PER_DOC,
+                       "map_concurrency": config.WIDE_MAP_CONCURRENCY, "max_concepts": config.WIDE_MAX_CONCEPTS}
     return cfg
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--system", default="baseline", choices=["baseline", "agent", "phase5"])
+    ap.add_argument("--system", default="baseline", choices=["baseline", "agent", "phase5", "phase6"],
+                    help="phase6 = phase5 + router: wide questions take the map-reduce path (wide.py)")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--eval-set", type=Path, metavar="FILE",
                     help=f"questions file in {EVAL_DIR} (default {EVAL_SET.name}), e.g. eval_set_final.jsonl")

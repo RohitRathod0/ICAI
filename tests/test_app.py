@@ -78,8 +78,8 @@ def fake_llm(monkeypatch):
     return calls
 
 
-def _client(system="phase5"):
-    return TestClient(app_mod.create_app(retriever=FakeRetriever(), system=system))
+def _client(system="phase5", router=False):
+    return TestClient(app_mod.create_app(retriever=FakeRetriever(), system=system, router=router))
 
 
 def _events(body: str) -> list[tuple[str, dict]]:
@@ -95,7 +95,7 @@ def _events(body: str) -> list[tuple[str, dict]]:
 
 
 def _check_payload(res: dict) -> None:
-    assert set(res) == {"answer", "citations", "unverified_refs", "trace", "seconds"}
+    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds"}
     assert all(set(c) == {"n", "label", "chunk_id", "snippet"} for c in res["citations"])
     assert isinstance(res["seconds"], float)
 
@@ -164,7 +164,7 @@ def test_stream_following_refs_event(fake_llm, monkeypatch):
         def rerank(self, query, ids):          # the expanded chunk ranks above the shown ones
             return [CHUNKS[i] for i in sorted(dict.fromkeys(ids), key=lambda i: i != "gca")]
 
-    with TestClient(app_mod.create_app(retriever=RefRetriever(), system="phase5")) as c:
+    with TestClient(app_mod.create_app(retriever=RefRetriever(), system="phase5", router=False)) as c:
         evs = _events(c.get("/ask/stream", params={"question": "Q"}).text)
     refs_ev = [d for e, d in evs if e == "following_refs"]
     assert refs_ev and refs_ev[0]["nodes"] == ["General Clauses Act s.26"] and refs_ev[0]["sub"] == 2

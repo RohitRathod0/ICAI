@@ -127,6 +127,14 @@ JUDGE_REASONING_EFFORT = "low"
 # --- App (app.py) ----------------------------------------------------------
 APP_SYSTEM = os.environ.get("SYSTEM", "phase5")       # baseline | phase4 | phase5
 APP_SNIPPET_CHARS = 600                               # source text shown when a citation chip opens
+APP_ROUTER = os.environ.get("ROUTER", "1") != "0"     # app: route questions; "wide" ones take wide.py
+
+# --- Wide questions (wide.py) ----------------------------------------------
+WIDE_MAX_DOCS = 20              # documents kept after breadth retrieval
+WIDE_CHUNKS_PER_DOC = 3         # best chunks per document sent to its map call
+WIDE_MAP_CONCURRENCY = 3        # map calls in flight at once
+WIDE_MAX_CONCEPTS = 8           # concepts the router may give a wide question
+WIDE_MAP_MODEL = os.environ.get("WIDE_MAP_MODEL") or LLM_MODEL
 
 # --- Chunking --------------------------------------------------------------
 TOKENIZER = "cl100k_base"
