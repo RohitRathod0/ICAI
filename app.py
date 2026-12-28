@@ -11,8 +11,8 @@
 
 The system (baseline | phase4 | phase5) comes from config.APP_SYSTEM (env SYSTEM, default
 phase5) and the reasoning effort from config.REASONING_EFFORT (env REASONING_EFFORT). With
-config.APP_ROUTER (env ROUTER, default on) phase4/phase5 plan with the router, and questions it
-classifies as "wide" take the map-reduce path in wide.py. The
+config.APP_ROUTER (env ROUTER, default on) phase4/phase5 first ask the router (its own call):
+questions it classifies as "wide" take the map-reduce path in wide.py, all others the unchanged path. The
 retrieval models load once at startup; questions run one at a time because they share the GPU.
 
 Run:

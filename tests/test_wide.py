@@ -14,7 +14,8 @@ import llm
 import refs
 import wide
 
-ROUTER_HEAD, MAP_HEAD, REDUCE_HEAD = "You route and plan", "You read excerpts from ONE", "You answer a question that spans"
+PLANNER_HEAD = "You plan retrieval for questions"
+ROUTER_HEAD, MAP_HEAD, REDUCE_HEAD = "You route questions", "You read excerpts from ONE", "You answer a question that spans"
 
 
 def _chunk(cid, doc, text, subject="Financial Reporting", level="CA Final", chapter="8", unit="1"):
@@ -63,7 +64,7 @@ CONCEPTS = [{"query": "related party disclosures Ind AS 24"}, {"query": "related
 
 
 def fake_chat_factory(route="wide", concepts=CONCEPTS, not_relevant=("d05",), fail=("d06",), cite=(1, 2, 3)):
-    state = {"active": 0, "max_active": 0, "calls": {"router": 0, "map": 0, "reduce": 0, "answer": 0}}
+    state = {"active": 0, "max_active": 0, "calls": {"router": 0, "planner": 0, "map": 0, "reduce": 0, "answer": 0}}
     lock = threading.Lock()
 
     def chat(messages, model=None, json_mode=False, max_tokens=None, **kw):
@@ -71,7 +72,10 @@ def fake_chat_factory(route="wide", concepts=CONCEPTS, not_relevant=("d05",), fa
         base = {"prompt_tokens": 10, "completion_tokens": 5, "seconds": 0.01, "finish_reason": "stop"}
         if system.startswith(ROUTER_HEAD):
             state["calls"]["router"] += 1
-            return {**base, "text": json.dumps({"route": route, "concepts": concepts, "sub_questions": [
+            return {**base, "text": json.dumps({"route": route, "concepts": concepts})}
+        if system.startswith(PLANNER_HEAD):
+            state["calls"]["planner"] += 1
+            return {**base, "text": json.dumps({"sub_questions": [
                 {"query": "related parties", "level": None, "subjects": [], "framework": None}]})}
         if system.startswith(MAP_HEAD):
             with lock:
@@ -161,7 +165,7 @@ def test_router_wide_takes_the_wide_path_other_routes_do_not(fake_refs, monkeypa
     monkeypatch.setattr(llm, "chat", chat)
     out = agent.run("Q", FakeRetriever(), routed=True)
     assert out["trace"]["route"] == "wide" and state["calls"]["reduce"] == 1 and state["calls"]["answer"] == 0
-    assert out["trace"]["concepts"] == CONCEPTS
+    assert out["trace"]["concepts"] == CONCEPTS and state["calls"]["planner"] == 0      # wide: no plan() call
 
     for route, concepts in (("narrow", []), ("chain", []), ("wide", []), ("nonsense", CONCEPTS)):
         chat, state = fake_chat_factory(route=route, concepts=concepts)
@@ -169,6 +173,7 @@ def test_router_wide_takes_the_wide_path_other_routes_do_not(fake_refs, monkeypa
         out = agent.run("Q", FakeRetriever(), routed=True)
         expect = {"narrow": "narrow", "chain": "chain"}.get(route, "compositional")   # wide w/o concepts, unknown
         assert out["trace"]["route"] == expect and state["calls"]["reduce"] == 0 and state["calls"]["answer"] == 1
+        assert state["calls"]["router"] == 1 and state["calls"]["planner"] == 1 and out["trace"]["concepts"] == []
 
 
 def test_unrouted_run_never_calls_the_router(monkeypatch):
@@ -222,7 +227,10 @@ def test_eval_phase6_config_pins_router_and_wide_settings():
     import eval as ev
 
     p5, p6 = ev.run_config("phase5"), ev.run_config("phase6")
-    assert p6["agent_prompts"] != p5["agent_prompts"] and p6["wide"]["max_docs"] == config.WIDE_MAX_DOCS
+    assert p5["agent_prompts"] == p6["agent_prompts"] == "c030f29f4f"     # same PLANNER + SUFFICIENCY
+    assert p6["router"] == {"prompt": p6["router"]["prompt"], "reasoning_effort": "low",
+                            "max_tokens": config.ROUTER_MAX_TOKENS} and "router" not in p5
+    assert p6["wide"]["max_docs"] == config.WIDE_MAX_DOCS and "wide_prompts" in p6
     assert "wide_map" in p6["roles"] and "wide_map" not in p5["roles"] and "wide" not in p5
 
 
@@ -237,3 +245,59 @@ def test_wide_recall_is_scored_over_every_chunk_sent_to_the_map_step(fake_refs, 
                                                                real_map(q, doc, **kw))[1])
     out = wide.run_wide("Related parties across frameworks?", CONCEPTS, FakeRetriever())
     assert sorted(out["retrieved"]) == sorted(mapped) and len(mapped) > len(out["sources_sent"])
+
+
+def _recording_chat(route_name="narrow", cut_first=False):
+    """Deterministic fake LLM that records every call (system prompt, user message, kwargs)."""
+    calls = []
+
+    def chat(messages, **kw):
+        system = messages[0]["content"]
+        calls.append({"system": system, "user": messages[-1]["content"], **kw})
+        base = {"prompt_tokens": 3, "completion_tokens": 2, "seconds": 0.01, "finish_reason": "stop"}
+        if system.startswith(ROUTER_HEAD):
+            if cut_first and sum(c["system"].startswith(ROUTER_HEAD) for c in calls) == 1:
+                return {**base, "text": '{"route": "wi', "finish_reason": "length"}
+            return {**base, "text": json.dumps({"route": route_name, "concepts": []})}
+        if system.startswith(PLANNER_HEAD):
+            return {**base, "text": json.dumps({"sub_questions": [
+                {"query": "AS 18 related party", "level": "CA Inter", "subjects": [], "framework": "AS"},
+                {"query": "SA 550 procedures", "level": None, "subjects": [], "framework": None}]})}
+        if system.startswith("You check whether"):
+            return {**base, "text": json.dumps({"sub_questions": [
+                {"id": 1, "covered": True}, {"id": 2, "covered": False, "missing": "related party audit SA 550"}]})}
+        return {**base, "text": "Answer [1]."}
+    return chat, calls
+
+
+@pytest.mark.parametrize("route_name", ["narrow", "compositional", "chain"])
+def test_non_wide_routes_make_exactly_the_phase5_calls(fake_refs, monkeypatch, route_name):
+    chat, p5_calls = _recording_chat(route_name)
+    monkeypatch.setattr(llm, "chat", chat)
+    p5 = agent.run("Related parties?", FakeRetriever(), loop=True)
+    chat, p6_calls = _recording_chat(route_name)
+    monkeypatch.setattr(llm, "chat", chat)
+    p6 = agent.run("Related parties?", FakeRetriever(), loop=True, routed=True)
+    assert p6_calls[0]["system"].startswith(ROUTER_HEAD)
+    assert p6_calls[1:] == p5_calls and len(p5_calls) >= 3      # plan, sufficiency check(s), answer
+    assert p6["retrieved"] == p5["retrieved"] and p6["answer"] == p5["answer"]
+    assert p6["trace"]["route"] == route_name and "route" not in p5["trace"]
+    assert p6["tokens"] == p5["tokens"] + 5                       # + the router call
+
+
+def test_route_call_is_small_low_effort_and_retries_a_cut_reply(monkeypatch):
+    chat, calls = _recording_chat("narrow")
+    monkeypatch.setattr(llm, "chat", chat)
+    r = agent.route("Q")
+    assert len(calls) == 1 and calls[0]["reasoning_effort"] == "low" and calls[0]["token_floor"] is False
+    assert calls[0]["max_tokens"] == config.ROUTER_MAX_TOKENS <= 2000 and not r["retried_cut"]
+    chat, calls = _recording_chat("narrow", cut_first=True)
+    monkeypatch.setattr(llm, "chat", chat)
+    r = agent.route("Q")
+    assert len(calls) == 2 and "token_floor" not in calls[1] and r["retried_cut"] and r["route"] == "narrow"
+    assert r["prompt_tokens"] == 6 and r["completion_tokens"] == 4
+
+
+def test_planner_prompt_hash_unchanged():
+    import hashlib
+    assert hashlib.sha1((agent.PLANNER + agent.SUFFICIENCY).encode()).hexdigest()[:10] == "c030f29f4f"

@@ -1,6 +1,6 @@
 """Router-only pass: classify every eval question with the Phase 6 router (no retrieval, no GPU).
 
-One router call per question (agent.plan_routed), checkpointed per question, so a stopped pass
+One router call per question (agent.route: route + concepts only), checkpointed per question, so a stopped pass
 resumes where it left off. Writes a confusion table, route chosen vs question type, and the
 verdict for the target: every wide question routed "wide", at most MAX_FALSE_WIDE of the others.
 
@@ -26,11 +26,12 @@ MAX_FALSE_WIDE = 2
 
 
 def run_settings() -> dict:
-    return {"router_prompt": hashlib.sha1(agent.ROUTER.encode()).hexdigest()[:10],
-            "planner": config.PLANNER_MODEL, "max_concepts": config.WIDE_MAX_CONCEPTS}
+    return {"router_prompt": hashlib.sha1(agent.ROUTE.encode()).hexdigest()[:10],
+            "planner": config.PLANNER_MODEL, "max_concepts": config.WIDE_MAX_CONCEPTS,
+            "reasoning_effort": config.ROUTER_REASONING_EFFORT, "max_tokens": config.ROUTER_MAX_TOKENS}
 
 
-def classify(items: list[tuple[str, dict]], catalog: dict, out_path: Path, log=print) -> list[dict]:
+def classify(items: list[tuple[str, dict]], out_path: Path, log=print) -> list[dict]:
     """Route each (set name, item) not yet in out_path; append one row per question."""
     rows = [json.loads(l) for l in out_path.open(encoding="utf-8")] if out_path.exists() else []
     done = {r["qid"] for r in rows}
@@ -39,14 +40,15 @@ def classify(items: list[tuple[str, dict]], catalog: dict, out_path: Path, log=p
         for n, (set_name, item) in enumerate(todo, len(done) + 1):
             t0 = time.time()
             try:
-                subs, resp = agent.plan_routed(item["question"], catalog)
+                resp = agent.route(item["question"])
             except Exception as exc:          # rate limit etc.: stop, resume later
                 log(f"[stopped] {item['qid']}: {type(exc).__name__}: {str(exc)[:200]}")
                 break
             row = {"qid": item["qid"], "set": set_name, "type": item["type"], "route": resp["route"],
                    "route_raw": resp.get("route_raw"), "concepts": [c["query"] for c in resp["concepts"]],
-                   "n_sub_questions": len(subs), "fallback": resp.get("fallback"),
-                   "seconds": round(time.time() - t0, 1)}
+                   "retried_cut": resp["retried_cut"],
+                   "tokens": resp["prompt_tokens"] + resp["completion_tokens"],
+                   "completion_tokens": resp["completion_tokens"], "seconds": round(time.time() - t0, 1)}
             rows.append(row)
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             f.flush()
@@ -69,6 +71,15 @@ def confusion(rows: list[dict]) -> str:
     lines.append("| " + " | ".join(["all", *[str(sum(r["route"] == x for r in rows)) for x in agent.ROUTES],
                                     str(len(rows))]) + " |")
     return "\n".join(lines)
+
+
+def timing(rows: list[dict]) -> dict:
+    secs = sorted(r["seconds"] for r in rows)
+    if not secs:
+        return {}
+    return {"mean": round(sum(secs) / len(secs), 1), "median": secs[len(secs) // 2], "max": secs[-1],
+            "completion_tokens_mean": round(sum(r.get("completion_tokens") or 0 for r in rows) / len(rows)),
+            "retried_cut": sum(bool(r.get("retried_cut")) for r in rows)}
 
 
 def verdict(rows: list[dict]) -> dict:
@@ -102,15 +113,17 @@ def main() -> None:
             raise SystemExit(f"Refusing to resume {run_dir}: settings changed {changed}. Use a new --name.")
     cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-    catalog = agent.subject_catalog({c["chunk_id"]: c for c in ev._load_chunk_meta()})
-    rows = classify(items, catalog, out_path)
-    table, v = confusion(rows), verdict(rows)
+    rows = classify(items, out_path)
+    table, v, t = confusion(rows), verdict(rows), timing(rows)
     report = (f"Router pass `{args.name}`: {len(rows)}/{len(items)} questions, planner `{cfg['planner']}`.\n\n"
               f"{table}\n\nWide -> wide: {v['wide_to_wide']} (missed: {', '.join(v['missed_wide']) or 'none'}). "
               f"Non-wide -> wide: {v['non_wide_to_wide']} (target <= {MAX_FALSE_WIDE}; "
-              f"{', '.join(v['false_wide']) or 'none'}). Target {'MET' if v['passed'] else 'NOT met'}.")
+              f"{', '.join(v['false_wide']) or 'none'}). Target {'MET' if v['passed'] else 'NOT met'}.\n\n"
+              f"Seconds per route call: mean {t.get('mean')}, median {t.get('median')}, max {t.get('max')}; "
+              f"completion tokens mean {t.get('completion_tokens_mean')}; cut replies retried {t.get('retried_cut')}.")
     (run_dir / "confusion.md").write_text(report + "\n", encoding="utf-8")
-    (run_dir / "verdict.json").write_text(json.dumps({**v, "complete": len(rows) == len(items)}, indent=2),
+    (run_dir / "verdict.json").write_text(json.dumps({**v, "seconds_per_route_call": t,
+                                                      "complete": len(rows) == len(items)}, indent=2),
                                           encoding="utf-8")
     print("\n" + report)
 

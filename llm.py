@@ -260,13 +260,15 @@ def _handle_gemini_error(exc, attempt: int, retries: int) -> float:
 
 # ---------------------------------------------------------------------------- chat
 def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = False,
-         reasoning_effort: str = config.REASONING_EFFORT, max_tokens: int = 4096, retries: int = 6) -> dict:
+         reasoning_effort: str = config.REASONING_EFFORT, max_tokens: int = 4096, retries: int = 6,
+         token_floor: bool = True) -> dict:
     """Return {"text", "prompt_tokens", "completion_tokens", "seconds", "model", "provider",
-    "finish_reason", "max_tokens"}."""
+    "finish_reason", "max_tokens"}. token_floor=False skips the NVIDIA output floor, for small
+    fixed-size replies (the router) whose caller handles a cut reply."""
     provider = provider_of(model)
     if provider == "groq":
         max_tokens = fit_max_tokens(messages, max_tokens, model)
-    if provider == "nvidia":
+    if provider == "nvidia" and token_floor:
         max_tokens = max(max_tokens, config.NVIDIA_MIN_MAX_TOKENS)
     host = upstream_host(model)
     kwargs = {"model": model[3:] if host else model, "messages": messages, "temperature": 0,

@@ -357,8 +357,11 @@ def _base_config(system: str) -> dict:
     if system == "phase6":
         import agent
         import wide
-        cfg["agent_prompts"] = hashlib.sha1((agent.ROUTER + agent.SUFFICIENCY + wide.MAP + wide.REDUCE)
-                                            .encode()).hexdigest()[:10]
+        cfg["agent_prompts"] = hashlib.sha1((agent.PLANNER + agent.SUFFICIENCY).encode()).hexdigest()[:10]
+        cfg["router"] = {"prompt": hashlib.sha1(agent.ROUTE.encode()).hexdigest()[:10],
+                         "reasoning_effort": config.ROUTER_REASONING_EFFORT,
+                         "max_tokens": config.ROUTER_MAX_TOKENS}
+        cfg["wide_prompts"] = hashlib.sha1((wide.MAP + wide.REDUCE).encode()).hexdigest()[:10]
         cfg["max_hops"] = agent.MAX_HOPS
         cfg["wide"] = {"max_docs": config.WIDE_MAX_DOCS, "chunks_per_doc": config.WIDE_CHUNKS_PER_DOC,
                        "map_concurrency": config.WIDE_MAP_CONCURRENCY, "max_concepts": config.WIDE_MAX_CONCEPTS}
@@ -373,6 +376,8 @@ def main() -> None:
     ap.add_argument("--eval-set", type=Path, metavar="FILE",
                     help=f"questions file in {EVAL_DIR} (default {EVAL_SET.name}), e.g. eval_set_final.jsonl")
     ap.add_argument("--reviewed-only", action="store_true")
+    ap.add_argument("--only-qids", help="comma-separated qids: run just these questions of the set "
+                                        "(e.g. phase6 on the questions its router sends to wide)")
     ap.add_argument("--name", help="run folder name (default: <system>-<timestamp>); "
                                    "an existing folder is resumed")
     ap.add_argument("--rescore", help="run folder: recompute recall with the current gold, no LLM calls")
@@ -421,6 +426,12 @@ def main() -> None:
     if args.reviewed_only:
         items = [i for i in items if i.get("reviewed")]
     items = items[: args.limit] if args.limit else items
+    only = sorted({q.strip() for q in (args.only_qids or "").split(",") if q.strip()})
+    if only:
+        unknown = set(only) - {i["qid"] for i in items}
+        if unknown:
+            raise SystemExit(f"--only-qids not in {set_path.name}: {sorted(unknown)}")
+        items = [i for i in items if i["qid"] in only]
     catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
     run_dir = RUNS_DIR / (args.name or f"{args.system}-{datetime.now():%Y%m%d-%H%M}")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -429,6 +440,8 @@ def main() -> None:
     # same --name skips finished questions, but only if the run settings are unchanged.
     cfg_path, results_path = run_dir / "config.json", run_dir / "results.jsonl"
     cfg = run_config(args.system, args.k, args.retrieval_only, args.reuse_retrieval, set_path)
+    if only:
+        cfg["only_qids"] = only
     if cfg_path.exists():
         saved = json.loads(cfg_path.read_text(encoding="utf-8"))
         changed = {k: (saved.get(k), v) for k, v in cfg.items() if saved.get(k) != v}

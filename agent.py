@@ -49,24 +49,16 @@ Return JSON: {{"sub_questions": [{{"query": "...", "level": ..., "subjects": [..
 
 ROUTES = ("narrow", "compositional", "chain", "wide")
 
-# The router is a separate prompt (PLANNER is unchanged, so runs that pin its hash still resume).
-ROUTER = """You route and plan retrieval for questions about ICAI CA study material (CA Inter and CA Final).
-First classify the question as one route:
+# The router is its own call, before planning: it returns only the route (and, for "wide", the
+# concepts). Non-wide routes then run the unchanged plan() + PLANNER, i.e. exactly the Phase 5 path.
+ROUTE = """You route questions about ICAI CA study material (CA Inter and CA Final) to a retrieval strategy.
+Classify the question as one route:
 - "narrow": one concept, provision, standard or computation, answered from one place.
 - "compositional": 2 to 4 distinct concepts, each needing its own retrieval, combined in one answer.
 - "chain": one step leads to the next, e.g. a scenario must first be mapped to a legal or accounting term and then that term's rule applied.
 - "wide": the same concept across many documents, frameworks or laws (more than 4 documents), e.g. "related-party transactions under AS, Ind AS, the Companies Act, auditing standards, CARO and GST".
-Then plan:
-- sub_questions (every route): 1 to {max_subq} self-contained sub-questions, one per distinct concept, provision, standard or computation step, each with search filters chosen only when you are confident:
-  - level: "CA Inter" or "CA Final", or null if unsure.
-  - subjects: subjects from the catalog below that should contain the answer, or [] if unsure.
-  - framework: "AS" or "Ind AS" when the sub-question is about accounting standards and the framework is clear, else null.
-- concepts (only for "wide", else []): 3 to {max_concepts} short search queries, one per framework, law or standard the answer must cover, each naming it as the study material would (e.g. "related party disclosures AS 18", "related party transactions section 188 Companies Act").
-
-Subject catalog:
-{catalog}
-
-Return JSON: {{"route": "...", "sub_questions": [{{"query": "...", "level": ..., "subjects": [...], "framework": ...}}], "concepts": [{{"query": "..."}}]}}"""
+For "wide" only, also give concepts: 3 to {max_concepts} short search queries, one per framework, law or standard the answer must cover, each naming it as the study material would (e.g. "related party disclosures AS 18", "related party transactions section 188 Companies Act"). For every other route, concepts is [].
+Return only JSON: {{"route": "...", "concepts": [{{"query": "..."}}]}}"""
 
 
 def subject_catalog(chunks: dict) -> dict[str, set[str]]:
@@ -108,29 +100,32 @@ def plan(question: str, catalog: dict[str, set[str]]) -> tuple[list[dict], dict]
     return subs, resp
 
 
-def plan_routed(question: str, catalog: dict[str, set[str]]) -> tuple[list[dict], dict]:
-    """Router + planner in one call: resp gets "route" (one of ROUTES) and "concepts" (wide only).
-    An unknown route counts as "compositional"; a wide route without concepts falls back to it too."""
-    cat_txt = "\n".join(f"- {lvl}: " + "; ".join(sorted(subs)) for lvl, subs in sorted(catalog.items()))
-    resp = llm.chat([{"role": "system", "content": ROUTER.format(max_subq=MAX_SUBQ,
-                                                                  max_concepts=config.WIDE_MAX_CONCEPTS,
-                                                                  catalog=cat_txt)},
-                     {"role": "user", "content": question}], model=config.PLANNER_MODEL,
-                    json_mode=True, max_tokens=3000)
+def route(question: str) -> dict:
+    """Router call: resp gets "route" (one of ROUTES), "concepts" (wide only), "route_raw" and
+    "retried_cut". An unknown route counts as "compositional"; so does a wide route without concepts."""
+    msgs = [{"role": "system", "content": ROUTE.format(max_concepts=config.WIDE_MAX_CONCEPTS)},
+            {"role": "user", "content": question}]
+    kw = dict(model=config.PLANNER_MODEL, json_mode=True, reasoning_effort=config.ROUTER_REASONING_EFFORT)
+    resp = llm.chat(msgs, max_tokens=config.ROUTER_MAX_TOKENS, token_floor=False, **kw)
+    retried = resp.get("finish_reason") == "length"
+    if retried:                                   # cut reply: once more with the provider's floor
+        first = resp
+        resp = llm.chat(msgs, max_tokens=config.ROUTER_MAX_TOKENS, **kw)
+        for key in ("prompt_tokens", "completion_tokens", "seconds"):
+            resp[key] = (resp.get(key) or 0) + (first.get(key) or 0)
     try:
         raw = json.loads(resp["text"])
     except json.JSONDecodeError:
         raw = {}
     raw = raw if isinstance(raw, dict) else {}
-    subs = _clean_plan(raw, question, catalog)
     concepts = [{"query": str(c.get("query")).strip()} for c in (raw.get("concepts") or [])
                 if isinstance(c, dict) and str(c.get("query") or "").strip()][: config.WIDE_MAX_CONCEPTS]
-    route = raw.get("route") if raw.get("route") in ROUTES else "compositional"
-    if route == "wide" and not concepts:
-        route = "compositional"
-    resp.update({"fallback": not _clean_plan_had_valid(raw), "route": route, "concepts": concepts,
-                 "route_raw": raw.get("route")})
-    return subs, resp
+    name = raw.get("route") if raw.get("route") in ROUTES else "compositional"
+    if name == "wide" and not concepts:
+        name = "compositional"
+    resp.update({"route": name, "concepts": concepts if name == "wide" else [],
+                 "route_raw": raw.get("route"), "retried_cut": retried})
+    return resp
 
 
 def _clean_plan_had_valid(raw) -> bool:
@@ -268,8 +263,8 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     """answer=False stops after retrieval (planner/sufficiency calls only): for cheap recall runs.
     loop=True adds the Phase 5 sufficiency loop after the Phase 4 retrieval.
     progress(event: dict), if given, is called at each stage (the app's live progress stream).
-    routed=True plans with the router: a "wide" question takes wide.run_wide, every other route
-    the path below."""
+    routed=True asks the router first (its own call): a "wide" question takes wide.run_wide, every
+    other route the unchanged path below (same plan(), loop and answer step as Phase 5)."""
     from retrieve import Retriever
 
     emit = progress or _no_progress
@@ -277,22 +272,20 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     t0 = time.time()
     emit({"stage": "planning"})
     catalog = subject_catalog(retriever.chunks)
+    routing = None
     if routed:
-        subs, plan_resp = plan_routed(question, catalog)
-        emit({"stage": "route", "route": plan_resp["route"], "concepts": plan_resp["concepts"]})
-        if plan_resp["route"] == "wide":
+        routing = route(question)
+        emit({"stage": "route", "route": routing["route"], "concepts": routing["concepts"]})
+        if routing["route"] == "wide":
             import wide
 
-            out = wide.run_wide(question, plan_resp["concepts"], retriever, answer=answer, progress=emit)
-            plan_tokens = plan_resp["prompt_tokens"] + plan_resp["completion_tokens"]
-            out["trace"].update({"plan": subs, "n_sub_questions": len(subs), "plan_fallback": plan_resp["fallback"],
-                                 "plan_tokens": plan_tokens, "plan_seconds": plan_resp["seconds"],
-                                 "concepts": plan_resp["concepts"]})
-            out["tokens"] += plan_tokens
+            out = wide.run_wide(question, routing["concepts"], retriever, answer=answer, progress=emit)
+            route_tokens = routing["prompt_tokens"] + routing["completion_tokens"]
+            out["trace"].update(_route_trace(routing))
+            out["tokens"] += route_tokens
             out["seconds"] = round(time.time() - t0, 2)
             return out
-    else:
-        subs, plan_resp = plan(question, catalog)
+    subs, plan_resp = plan(question, catalog)
     emit({"stage": "sub_questions", "sub_questions": subs, "plan_fallback": plan_resp["fallback"]})
     rankings, sub_traces, keeps = [], [], []
     for i, sub in enumerate(subs, 1):
@@ -306,9 +299,10 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     plan_tokens = plan_resp["prompt_tokens"] + plan_resp["completion_tokens"]
     trace = {"plan": sub_traces, "n_sub_questions": len(subs), "plan_fallback": plan_resp["fallback"],
              "plan_tokens": plan_tokens, "plan_seconds": plan_resp["seconds"]}
-    if routed:
-        trace["route"] = plan_resp["route"]
+    if routing:
+        trace.update(_route_trace(routing))
     loop_tokens = 0
+    route_tokens = routing["prompt_tokens"] + routing["completion_tokens"] if routing else 0
     if loop:
         trace["phase4_retrieved"] = [c["chunk_id"] for c in chunks]
         rankings, loop_trace, loop_tokens = sufficiency_loop(question, subs, rankings, retriever, k, keeps,
@@ -318,7 +312,7 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     if not answer:
         return {"question": question, "answer": None, "raw_answer": None, "sources_sent": None,
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace,
-                "tokens": plan_tokens + loop_tokens, "seconds": round(time.time() - t0, 2)}
+                "tokens": route_tokens + plan_tokens + loop_tokens, "seconds": round(time.time() - t0, 2)}
     emit({"stage": "answering", "n_sources": len(chunks)})
     out = generate(question, chunks)
     out.update({
@@ -327,10 +321,16 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
         "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
                   "retried_truncated": out["retried_truncated"],
                   "ungrounded_refs": out["ungrounded_refs"]},
-        "tokens": plan_tokens + loop_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
+        "tokens": route_tokens + plan_tokens + loop_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })
     return out
+
+
+def _route_trace(routing: dict) -> dict:
+    return {"route": routing["route"], "route_raw": routing["route_raw"], "concepts": routing["concepts"],
+            "route_tokens": routing["prompt_tokens"] + routing["completion_tokens"],
+            "route_seconds": routing["seconds"], "route_retried_cut": routing["retried_cut"]}
 
 
 def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]], retriever, k: int,
