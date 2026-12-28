@@ -68,6 +68,11 @@ Score 0.5 if it is partly right: correct approach or conclusion but missing key 
 Score 0 if it is wrong, mostly missing, or says it cannot answer.
 Ignore citation tags and formatting. Return JSON: {"score": 0 | 0.5 | 1, "reason": "<one sentence>"}"""
 
+JUDGE_SLOT = """You grade ONE part of an answer to a CA exam question that spans several frameworks (standards, laws, auditing standards).
+You get the question, the name of one framework part, the official key for that part only, and the full candidate answer.
+Score 1 if the candidate covers the key points of this part correctly. Score 0.5 if it covers this part only partly or with a material error. Score 0 if it leaves this part out, gets it wrong, or says it cannot answer.
+Judge only this part: ignore whether the other parts are covered. Ignore citation tags and formatting. Return JSON: {"score": 0 | 0.5 | 1, "reason": "<one sentence>"}"""
+
 JUDGE_CITATIONS = """You check citations in an answer to an exam question. For each numbered claim, decide whether the cited source text supports the claim: the claim follows from the source, possibly together with other cited sources for that same claim.
 A claim that applies a definition, rule, classification or example from the source to the specific facts of the question IS supported when the source's rule covers the case (e.g. the source lists "salary paid to office staff" as an administrative overhead, and the claim says the general manager's salary is an administration cost). Mark a claim unsupported only when the source does not contain the rule or fact the claim relies on, or contradicts it. Ignore formatting (table rows, bullets) and arithmetic done on figures taken from the question.
 Return JSON: {"verdicts": [{"claim": <claim number>, "source": <source number>, "supported": true | false}, ...]} with one entry per (claim, source) pair listed."""
@@ -146,6 +151,8 @@ def retrieval_recall(gold_docs: list, retrieved: list[str], catalog: dict,
 
 
 def judge_correctness(item: dict, answer_text: str) -> dict:
+    if item.get("key_slots"):
+        return judge_slots(item, answer_text)
     user = (f"Question:\n{item['question'][:4000]}\n\nOfficial answer:\n{item['official_answer'][:5000]}"
             f"\n\nCandidate answer:\n{answer_text[:6000]}")
     resp = llm.chat([{"role": "system", "content": JUDGE_CORRECTNESS}, {"role": "user", "content": user}],
@@ -153,6 +160,31 @@ def judge_correctness(item: dict, answer_text: str) -> dict:
     out = json.loads(resp["text"])
     score = float(out.get("score", 0))
     return {"score": score if score in (0.0, 0.5, 1.0) else 0.0, "reason": out.get("reason", "")}
+
+
+def judge_slots(item: dict, answer_text: str) -> dict:
+    """Wide questions: the key is split by framework slot; each part is judged 0 / 0.5 / 1 against
+    the full candidate answer (not truncated) and the scores are averaged."""
+    slots = []
+    for part in item["key_slots"]:
+        user = (f"Question:\n{item['question']}\n\nPart to grade: {part['slot']}\n\n"
+                f"Official key for this part:\n{part['key']}\n\nCandidate answer (full):\n{answer_text or ''}")
+        resp = llm.chat([{"role": "system", "content": JUDGE_SLOT}, {"role": "user", "content": user}],
+                        model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT,
+                        max_tokens=1000)
+        out = json.loads(resp["text"])
+        score = float(out.get("score", 0))
+        slots.append({"slot": part["slot"], "score": score if score in (0.0, 0.5, 1.0) else 0.0,
+                      "reason": out.get("reason", "")})
+    return {"score": round(sum(x["score"] for x in slots) / len(slots), 3),
+            "reason": "; ".join(f"{x['slot']} {x['score']:g}" for x in slots), "slots": slots}
+
+
+def gold_slot_hits(gold_docs: list, retrieved: list[str], catalog: dict, chunks_meta: dict) -> list[bool]:
+    """Per gold slot (in eval-set order): is any of its chapters among the retrieved chunks?"""
+    got = {chapter_key(chunks_meta[c]) for c in retrieved if c in chunks_meta}
+    return [bool({chapter_key(catalog[d]) for d in ([g] if isinstance(g, str) else g) if d in catalog} & got)
+            for g in gold_docs]
 
 
 _CLAIM_RE = re.compile(r"[^.\n!?]*?(?:\[\d{1,2}\])+[^\[\n]*?(?=[.\n!?]|$)")
@@ -274,6 +306,8 @@ def run_config(system: str, k: int = config.FINAL_K, retrieval_only: bool = Fals
         if Path(eval_set).resolve().parent != EVAL_DIR.resolve():
             raise SystemExit(f"--eval-set must be a file in {EVAL_DIR}")
         cfg["eval_set"] = Path(eval_set).name
+        if any(i.get("key_slots") for i in load_items(Path(eval_set))):
+            cfg["slot_judge"] = hashlib.sha1(JUDGE_SLOT.encode()).hexdigest()[:10]
     if reuse_retrieval:
         cfg["reuse_retrieval"] = Path(reuse_retrieval).name
     if k != config.FINAL_K:
@@ -437,7 +471,10 @@ def main() -> None:
                     "reviewed": item.get("reviewed", False),
                     "act_mismatch": bool(item.get("act_mismatch")),
                     "recall": recall, "all_gold_hit": all_hit,
+                    "gold_slots_hit": gold_slot_hits(item["gold_docs"], res["retrieved"], catalog, chunks_meta),
+                    "n_retrieved": len(res["retrieved"]),
                     "correctness": corr["score"], "correctness_reason": corr["reason"],
+                    "correctness_slots": corr.get("slots"),
                     "citation_pairs": cit["pairs"], "citation_supported": cit["supported"],
                     "tokens": res["tokens"], "seconds": res["seconds"],
                     "seconds_with_judge": round(time.time() - t0, 1),
@@ -484,6 +521,7 @@ def rescore(run_dir: Path) -> None:
         r["type"], r["gold_docs"], r["reviewed"] = item["type"], item["gold_docs"], item.get("reviewed", False)
         r["act_mismatch"] = bool(item.get("act_mismatch"))
         r["recall"], r["all_gold_hit"] = retrieval_recall(item["gold_docs"], r["retrieved"], catalog, chunks_meta)
+        r["gold_slots_hit"] = gold_slot_hits(item["gold_docs"], r["retrieved"], catalog, chunks_meta)
         if r.get("raw_answer"):                  # Phase 6 grounding check: regex only, no LLM
             from answer import ungrounded_references
             sent = [chunks_meta[c] for c in r.get("sources_sent") or r["retrieved"]]
@@ -537,6 +575,7 @@ def rejudge_correctness(run_dir: Path, qids: list[str]) -> None:
         r["judge_model_correctness"] = config.JUDGE_MODEL
         print(f"  {r['qid']}: correct {r['correctness']} -> {corr['score']}  ({corr['reason'][:100]})")
         r["correctness"], r["correctness_reason"] = corr["score"], corr["reason"]
+        r["correctness_slots"] = corr.get("slots")
         tmp = path.with_suffix(".tmp")
         tmp.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in rows), encoding="utf-8")
         tmp.replace(path)

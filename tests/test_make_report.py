@@ -48,3 +48,28 @@ def test_report_tables_placeholders_and_readme_markers(tmp_path, monkeypatch):
     mr.write_readme(out, readme)
     text = readme.read_text(encoding="utf-8")
     assert text.startswith("intro") and text.rstrip().endswith("after") and "STALE-SECTION" not in text
+
+
+def test_wide_table_recall_slots_and_routes(tmp_path, monkeypatch):
+    monkeypatch.setattr(mr, "RUNS_DIR", tmp_path)
+
+    def write(name, n, per_row):
+        d = tmp_path / name
+        d.mkdir()
+        d.joinpath("results.jsonl").write_text(
+            "".join(json.dumps({"qid": f"w{i + 1:02d}", **per_row(i)}) + "\n" for i in range(n)), encoding="utf-8")
+
+    write("bw", 5, lambda i: {"recall": 0.5, "all_gold_hit": False, "gold_docs": ["a", "b"],
+                              "gold_slots_hit": [True, False], "retrieved": ["c"] * 8, "n_retrieved": 8,
+                              "correctness": 0.25, "citation_pairs": 2, "citation_supported": 1, "seconds": 10})
+    write("w6", 5, lambda i: {"recall": 1.0, "all_gold_hit": True, "gold_docs": ["a", "b"],
+                              "retrieved": ["c"] * 60, "correctness": 0.75, "citation_pairs": 0,
+                              "citation_supported": 0, "seconds": 100,
+                              "trace": {"route": "wide" if i else "compositional"}})   # no gold_slots_hit: from recall
+    write("p5w", 2, lambda i: {"recall": 1.0, "all_gold_hit": True, "gold_docs": ["a"], "retrieved": [],
+                               "seconds": 1})
+    out = mr.wide({"baseline": "bw", "phase5": "p5w", "phase6": "w6"})
+    assert "`bw` | 8 | 0.50 | 0.00 | 5/10 | 0.25 | 0.50 | 10 |" in out
+    assert "`p5w` (2/5) | _pending_" in out
+    assert "(routes: w01 compositional, w02 wide" in out and "| 60 | 1.00 | 1.00 | 10/10 | 0.75 | n/a | 100 |" in out
+    assert "| w01 | 1/2 slots, correct 0.25 | _pending_ | 2/2 slots, correct 0.75 |" in out

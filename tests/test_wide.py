@@ -224,3 +224,16 @@ def test_eval_phase6_config_pins_router_and_wide_settings():
     p5, p6 = ev.run_config("phase5"), ev.run_config("phase6")
     assert p6["agent_prompts"] != p5["agent_prompts"] and p6["wide"]["max_docs"] == config.WIDE_MAX_DOCS
     assert "wide_map" in p6["roles"] and "wide_map" not in p5["roles"] and "wide" not in p5
+
+
+def test_wide_recall_is_scored_over_every_chunk_sent_to_the_map_step(fake_refs, monkeypatch):
+    """eval.py scores recall on res["retrieved"]: for the wide path that must be every mapped chunk
+    (20 docs x up to 3), not only the chunks the reduce step cited."""
+    chat, state = fake_chat_factory(cite=(1,))
+    monkeypatch.setattr(llm, "chat", chat)
+    mapped = []
+    real_map = wide.map_doc
+    monkeypatch.setattr(wide, "map_doc", lambda q, doc, **kw: (mapped.extend(c["chunk_id"] for c in doc["chunks"]),
+                                                               real_map(q, doc, **kw))[1])
+    out = wide.run_wide("Related parties across frameworks?", CONCEPTS, FakeRetriever())
+    assert sorted(out["retrieved"]) == sorted(mapped) and len(mapped) > len(out["sources_sent"])

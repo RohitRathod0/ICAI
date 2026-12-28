@@ -33,6 +33,11 @@ KEY_QUESTIONS = {"q18": "overloaded truck, two laws: needs the double-jeopardy t
                  "q14": "long numerical answer (truncation case)",
                  "q26": "multi-hop chain"}
 DEFAULT_RUNS = {"baseline": "baseline-nv", "phase4": "phase4-nv", "phase5": "phase5-nv"}
+# wide questions (one concept across many chapters): run per system, scored per gold slot
+WIDE_N = 5
+WIDE_SYSTEMS = ("baseline", "phase5", "phase6")
+WIDE_LABELS = {**LABELS, "phase6": "Phase 6 (router + wide map-reduce)"}
+DEFAULT_WIDE_RUNS = {"baseline": "baseline-nv-wide", "phase5": "phase5-nv-wide", "phase6": "phase6-nv-wide"}
 # recall is LLM-answer-independent: a retrieval-only run can stand in until the full run is done
 DEFAULT_RETRIEVAL_RUNS = {"baseline": "baseline-retrieval", "phase4": "phase4-nv",
                           "phase5": "phase5-nv-retrieval"}
@@ -228,7 +233,51 @@ def roles(runs: dict[str, Run]) -> str:
     return ""
 
 
-def build(runs: dict[str, Run]) -> str:
+def slots_hit(row: dict) -> tuple[int, int]:
+    """(gold slots found, gold slots) for one row; older rows without per-slot hits use recall."""
+    hits = row.get("gold_slots_hit")
+    if hits is not None:
+        return sum(map(bool, hits)), len(hits)
+    n = len(row.get("gold_docs") or [])
+    return round(row["recall"] * n), n
+
+
+def wide(wide_runs: dict[str, str]) -> str:
+    """Wide set: recall over every chunk the system scored (k = 8 for baseline / Phase 5; every chunk
+    sent to the map step for the wide path), all-gold-hit, gold slots covered, slot-averaged correctness."""
+    header = ["System", "Chunks scored per q", "Recall", "All gold found", "Slots covered",
+              "Correctness (slot avg)", "Citation precision", "Seconds per q"]
+    rows, per_q = [], {}
+    for s in WIDE_SYSTEMS:
+        run = wide_runs.get(s)
+        rr = load_rows(run)
+        label = f"{WIDE_LABELS[s]} `{run}`" if run else WIDE_LABELS[s]
+        if len(rr) < WIDE_N:
+            rows.append([label + f" ({len(rr)}/{WIDE_N})", *([PENDING] * (len(header) - 1))])
+            continue
+        h = [slots_hit(r) for r in rr]
+        judged = [r["correctness"] for r in rr if r.get("correctness") is not None]
+        pairs = sum(r.get("citation_pairs") or 0 for r in rr)
+        routes = [((r.get("trace") or {}).get("route")) for r in rr]
+        if s == "phase6":
+            label += " (routes: " + ", ".join(f"{r['qid']} {x or '?'}" for r, x in zip(rr, routes)) + ")"
+        rows.append([label, num(mean([r.get("n_retrieved") or len(r["retrieved"]) for r in rr]), 0),
+                     num(mean([r["recall"] for r in rr])), num(mean([float(r["all_gold_hit"]) for r in rr])),
+                     f"{sum(a for a, _ in h)}/{sum(b for _, b in h)}", num(mean(judged)),
+                     num(sum(r.get("citation_supported") or 0 for r in rr) / pairs) if pairs else "n/a",
+                     num(mean([r["seconds"] for r in rr]), 0)])
+        for r, (a, b) in zip(rr, h):
+            c = r.get("correctness")
+            per_q.setdefault(r["qid"], {})[s] = f"{a}/{b} slots" + (f", correct {num(c)}" if c is not None else "")
+    out = [table(header, rows)]
+    if per_q:
+        out.append("Per question (gold slots found, slot-averaged correctness):\n\n" + table(
+            ["Question", *[WIDE_LABELS[s] for s in WIDE_SYSTEMS]],
+            [[q, *[per_q[q].get(s, PENDING) for s in WIDE_SYSTEMS]] for q in sorted(per_q)]))
+    return "\n\n".join(out)
+
+
+def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None) -> str:
     status = "; ".join(f"{s}: {runs[s].status()}" for s in SYSTEMS)
     parts = [
         START,
@@ -246,6 +295,10 @@ def build(runs: dict[str, Run]) -> str:
         "### Key questions\n\n" + key_questions(runs),
         "### Improved / regressed questions (recall)\n\n" + improved_regressed(runs),
         "### Cost and latency\n\n" + costs(runs),
+        "### Wide questions (5, one concept across 3-6 chapters)\n\nRecall is over every chunk the system "
+        "scored: the 8 sent to the answer step for baseline / Phase 5, every chunk sent to the map step for the "
+        "wide path. Correctness is judged per framework slot (0 / 0.5 / 1 each) and averaged.\n\n"
+        + wide(wide_runs if wide_runs is not None else DEFAULT_WIDE_RUNS),
         END,
     ]
     return "\n\n".join(p for p in parts if p)
@@ -273,11 +326,18 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", nargs="*", help="system=run for the full (answer) runs")
     ap.add_argument("--retrieval-runs", nargs="*", help="system=run for recall until the full run is done")
+    ap.add_argument("--wide-runs", nargs="*", help="system=run for the wide set (baseline, phase5, phase6)")
     ap.add_argument("--print", action="store_true", help="print instead of writing README.md")
     args = ap.parse_args()
     full, retr = _pairs(args.runs, DEFAULT_RUNS), _pairs(args.retrieval_runs, DEFAULT_RETRIEVAL_RUNS)
     runs = {s: Run(s, full[s], retr[s]) for s in SYSTEMS}
-    section = build(runs)
+    wide_runs = dict(DEFAULT_WIDE_RUNS)
+    for it in args.wide_runs or []:
+        k, _, v = it.partition("=")
+        if k not in WIDE_SYSTEMS or not v:
+            raise SystemExit(f"expected system=run with system in {WIDE_SYSTEMS}, got {it!r}")
+        wide_runs[k] = v
+    section = build(runs, wide_runs)
     if args.print:
         print(section)
     else:

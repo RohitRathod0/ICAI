@@ -231,3 +231,48 @@ def test_summarize_reports_final_types():
            "citation_supported": 0, "tokens": 10, "seconds": 1.0, "correctness": 1.0, "trace": {}}
     types = {s["type"] for s in ev.summarize([row])}
     assert {"final-composed", "overall"} <= types
+
+
+def test_wide_questions_are_judged_per_slot_with_the_full_answer(monkeypatch):
+    import eval as ev
+    import llm
+
+    item = {"question": "Related parties across frameworks?", "official_answer": "unused when key_slots exist",
+            "key_slots": [{"slot": "AS 18", "key": "k1"}, {"slot": "SA 550", "key": "k2"},
+                          {"slot": "GST", "key": "k3"}]}
+    answer = "A" * 9000 + " TAIL-MARKER"            # longer than the 6,000-char single-judge cut
+    seen = []
+    scores = iter([1, 0.5, 0.7])                     # 0.7 is not a valid grade -> 0
+
+    def fake_chat(messages, **kw):
+        seen.append(messages)
+        return {"text": json.dumps({"score": next(scores), "reason": "r"})}
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    out = ev.judge_correctness(item, answer)
+    assert len(seen) == 3
+    assert all(m[0]["content"] == ev.JUDGE_SLOT for m in seen)
+    for m, slot in zip(seen, ("AS 18", "SA 550", "GST")):
+        assert f"Part to grade: {slot}" in m[1]["content"] and "TAIL-MARKER" in m[1]["content"]
+    assert "k1" in seen[0][1]["content"] and "k2" not in seen[0][1]["content"]   # only that slot's key
+    assert [s["score"] for s in out["slots"]] == [1.0, 0.5, 0.0]
+    assert out["score"] == 0.5 and out["reason"] == "AS 18 1; SA 550 0.5; GST 0"
+
+
+def test_gold_slot_hits_in_order_with_alternatives():
+    import eval as ev
+
+    gold = ["inter-law-ch1", ["inter-aa-ch2", "inter-law-ch1"], "inter-aa-ch10-u1"]
+    hits = ev.gold_slot_hits(gold, ["inter-aa-ch2#0003", "inter-aa-ch10-u2#0001"], CAT, CHUNKS)
+    assert hits == [False, True, False]              # unit 2 is not unit 1
+
+
+def test_slot_judge_recorded_only_for_sets_with_key_slots(tmp_path, monkeypatch):
+    import eval as ev
+
+    monkeypatch.setattr(ev, "EVAL_DIR", tmp_path)
+    final, wide = tmp_path / "eval_set_final.jsonl", tmp_path / "eval_set_wide.jsonl"
+    final.write_text('{"qid": "f01"}\n', encoding="utf-8")
+    wide.write_text(json.dumps({"qid": "w01", "key_slots": [{"slot": "a", "key": "b"}]}) + "\n", encoding="utf-8")
+    assert "slot_judge" not in ev.run_config("phase5", eval_set=final)        # queued Final runs unchanged
+    assert len(ev.run_config("phase6", eval_set=wide)["slot_judge"]) == 10
