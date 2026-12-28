@@ -128,8 +128,8 @@ JUDGE_REASONING_EFFORT = "low"
 APP_SYSTEM = os.environ.get("SYSTEM", "phase5")       # baseline | phase4 | phase5
 APP_SNIPPET_CHARS = 600                               # source text shown when a citation chip opens
 ROUTER_REASONING_EFFORT = "low"     # route(): one small JSON {route, concepts}
-ROUTER_MAX_TOKENS = 1500            # below the NVIDIA floor on purpose; a cut reply retries once with it
-APP_ROUTER = os.environ.get("ROUTER", "1") != "0"     # app: route questions; "wide" ones take wide.py
+ROUTER_MAX_TOKENS = 4000            # below the NVIDIA floor on purpose; a cut reply retries once with it
+APP_ROUTER = os.environ.get("ROUTER", "0") == "1"     # app: route questions; "wide" ones take wide.py
 
 # --- Wide questions (wide.py) ----------------------------------------------
 WIDE_MAX_DOCS = 20              # documents kept after breadth retrieval

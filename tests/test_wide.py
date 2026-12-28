@@ -290,7 +290,7 @@ def test_route_call_is_small_low_effort_and_retries_a_cut_reply(monkeypatch):
     monkeypatch.setattr(llm, "chat", chat)
     r = agent.route("Q")
     assert len(calls) == 1 and calls[0]["reasoning_effort"] == "low" and calls[0]["token_floor"] is False
-    assert calls[0]["max_tokens"] == config.ROUTER_MAX_TOKENS <= 2000 and not r["retried_cut"]
+    assert calls[0]["max_tokens"] == config.ROUTER_MAX_TOKENS == 4000 and not r["retried_cut"]
     chat, calls = _recording_chat("narrow", cut_first=True)
     monkeypatch.setattr(llm, "chat", chat)
     r = agent.route("Q")
@@ -301,3 +301,39 @@ def test_route_call_is_small_low_effort_and_retries_a_cut_reply(monkeypatch):
 def test_planner_prompt_hash_unchanged():
     import hashlib
     assert hashlib.sha1((agent.PLANNER + agent.SUFFICIENCY).encode()).hexdigest()[:10] == "c030f29f4f"
+
+
+def test_wide_mode_override_takes_the_wide_path_whatever_the_router_says(fake_refs, monkeypatch):
+    seen = []
+    chat, state = fake_chat_factory(route="narrow", concepts=[])         # router would say narrow, no concepts
+    monkeypatch.setattr(llm, "chat", lambda m, **kw: (seen.append(m[-1]["content"]), chat(m, **kw))[1])
+    out = agent.run("Related parties everywhere?", FakeRetriever(), wide=True)
+    assert out["trace"]["route"] == "wide" and out["trace"]["route_forced"] is True
+    assert out["trace"]["concepts"] == [{"query": "Related parties everywhere?"}]   # fallback: the question
+    assert state["calls"]["planner"] == 0 and state["calls"]["reduce"] == 1
+    assert seen[0].endswith(agent.WIDE_FORCED_NOTE)                      # only the user message changes
+
+
+def test_app_wide_checkbox_forces_wide_on_phase5_without_router(fake_refs, monkeypatch):
+    chat, state = fake_chat_factory(route="narrow", concepts=CONCEPTS)
+    monkeypatch.setattr(llm, "chat", chat)
+    with TestClient(app_mod.create_app(retriever=FakeRetriever(), system="phase5", router=False)) as c:
+        h = c.get("/health").json()
+        assert h["router"] is False and h["wide_mode"] is True
+        plain = c.post("/ask", json={"question": "What is AS 18?"}).json()
+        assert "route" not in plain["trace"] and state["calls"]["router"] == 0       # no router by default
+        res = c.post("/ask", json={"question": "Related parties?", "wide": True}).json()
+        evs = _events(c.get("/ask/stream", params={"question": "Related parties?", "wide": "true"}).text)
+    assert res["trace"]["route"] == "wide" and res["coverage"]["docs_mapped"] == 20
+    assert evs[0][1]["wide"] is True and evs[2][0] == "route" and evs[2][1]["forced"] is True
+    assert evs[-1][0] == "done" and evs[-1][1]["result"]["coverage"] is not None
+
+
+def test_app_router_is_off_by_default(monkeypatch):
+    import importlib
+    monkeypatch.delenv("ROUTER", raising=False)
+    assert importlib.reload(config).APP_ROUTER is False
+    monkeypatch.setenv("ROUTER", "1")
+    assert importlib.reload(config).APP_ROUTER is True
+    monkeypatch.delenv("ROUTER")
+    importlib.reload(config)

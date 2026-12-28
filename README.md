@@ -44,7 +44,7 @@ flowchart TD
 | 4. Decomposition agent | `agent.py` | Planner with filters, retrieval per sub-question, merge |
 | 5. Reference graph + sufficiency loop | `refs.py`, `agent.py` | At most 3 hops: follow cited sections and standards, else rewrite the query |
 | 6. Citations, grounding, app | `answer.py`, `app.py`, `static/index.html` | Unverified-reference check, FastAPI with live progress (SSE), single-page UI |
-| Wide questions | `agent.py` (router), `wide.py` | The planner routes each question as narrow / compositional / chain / wide; wide ones (one concept across many documents) take breadth retrieval over the top 20 documents, a map call per document (3 at a time), a reduce call, and a coverage report |
+| Wide questions | `agent.py` (router), `wide.py` | A separate router call (route + concepts only) classifies each question as narrow / compositional / chain / wide; non-wide routes run the unchanged Phase 5 path, wide ones (the same concept across 3 or more frameworks / laws / standards) take breadth retrieval over the top 20 documents, a map call per document (3 at a time), a reduce call, and a coverage report. The page's wide-mode checkbox forces this path |
 
 ## Corpus
 
@@ -104,13 +104,13 @@ Environment settings:
 | --- | --- | --- |
 | `SYSTEM` | `phase5` | `baseline`, `phase4` or `phase5` |
 | `REASONING_EFFORT` | `medium` | the effort used for every LLM role |
-| `ROUTER` | `1` | `0` turns the router off: every question takes the Phase 4/5 path |
+| `ROUTER` | `0` | `1` turns the router on (`SYSTEM=phase5` + router = eval system `phase6`); it stays off unless the router pass and the phase6 regression check pass. The wide-mode checkbox works either way |
 | `LLM_MODEL`, `PLANNER_MODEL`, `SUFFICIENCY_MODEL` | Groq models (`config.py`) | e.g. `nvidia/nemotron-3.5-super-vl-120b-a12b` for all three; the provider follows from the model name |
 
 API:
 
-- `POST /ask {"question": "..."}` returns `{answer, citations: [{n, label, chunk_id, snippet}], unverified_refs, trace, seconds}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`.
-- `GET /ask/stream?question=...` sends Server-Sent Events as the question runs: `started`, `planning`, `route`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error`. A wide question streams `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and its payload carries `coverage`: the documents used and those found but not used, with the reason.
+- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, chunk_id, snippet}], unverified_refs, trace, seconds}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`.
+- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `planning`, `route`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error`. A wide question streams `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and its payload carries `coverage`: the documents used and those found but not used, with the reason.
 - `GET /health`.
 
 The retrieval models load once at startup. Questions run one at a time, because they share the GPU.
@@ -248,5 +248,5 @@ Recall@8 / all-gold-found, by how many documents the gold answer needs:
 - **Income-tax Act 2025 vs 1961.** The CA Inter Income-tax study material follows the Income-tax Act, 2025 (new section numbers, "tax year"). Every Suggested Answer and MTP (May 24 to May 26) follows the Income-tax Act, 1961. The 3 eval questions affected (q01, q09, q27) are tagged `act_mismatch`, and every metric is reported with and without them. The material has no old-to-new crosswalk: there are only 6 inline mentions, covering 5 sections, so none is built.
 - **Two truncated source PDFs.** `FR Ch 13 Unit 2` and `FM Ch 9 Unit 3` are one-page PDFs whose other pages were removed from the file; OCR cannot recover them. Download them again from the ICAI BoS site.
 - **Latency on free-tier endpoints.** The reasoning models think for thousands of tokens before each short JSON reply, and free endpoints are slow. On NVIDIA's free endpoint, a Phase 5 question takes about 6 minutes on average: 1 planner call plus about 2.7 sufficiency checks, at about 1.5 minutes each. Local retrieval takes seconds. The app streams progress so the page is never blank. Options are lower effort for the planner and the sufficiency check, or a paid endpoint.
-- **Wide questions (10+ files).** A question that needs many documents (for example related-party treatment across AS 18, Ind AS 24, section 188, SA 550, CARO and GST valuation) does not fit a plan of at most 4 sub-questions and k = 8 sources. `wide.py` adds a map-reduce path for questions the router marks "wide" (eval system `phase6`). It is built and tested with a fake LLM; its eval set (`wide` type) runs after the CA Final runs.
+- **Wide questions (10+ files).** A question that needs many documents (for example related-party treatment across AS 18, Ind AS 24, section 188, SA 550, CARO and GST valuation) does not fit a plan of at most 4 sub-questions and k = 8 sources. `wide.py` adds a map-reduce path for questions the router marks "wide" (eval system `phase6`), or that the user sends with wide mode on. Router check (`router_pass.py`, route vs question type over every eval question): the first pass used "more than 4 documents" as the wide threshold and routed only 3 of 5 wide questions wide (0 of 61 others), the two misses having 3 and 4 framework slots. The threshold was revised once, to "the same concept across 3 or more frameworks / laws / standards" (with "a few distinct concepts" as compositional), and re-checked with 3 held-out wide questions written after the revision and not used for tuning.
 - **Eval covers CA Inter only.** Suggested Answers and MTPs exist for CA Inter only, so CA Final and the AS vs Ind AS separation are not covered by the benchmark.

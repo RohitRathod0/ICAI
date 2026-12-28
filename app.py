@@ -11,8 +11,10 @@
 
 The system (baseline | phase4 | phase5) comes from config.APP_SYSTEM (env SYSTEM, default
 phase5) and the reasoning effort from config.REASONING_EFFORT (env REASONING_EFFORT). With
-config.APP_ROUTER (env ROUTER, default on) phase4/phase5 first ask the router (its own call):
-questions it classifies as "wide" take the map-reduce path in wide.py, all others the unchanged path. The
+config.APP_ROUTER (env ROUTER=1; default off, i.e. SYSTEM=phase5 without the router) phase4/phase5
+first ask the router (its own call): questions it classifies as "wide" take the map-reduce path in
+wide.py, all others the unchanged path. Independently, a request with wide=true (the page's
+wide-mode checkbox) always takes the wide path: a manual override, available with any system. The
 retrieval models load once at startup; questions run one at a time because they share the GPU.
 
 Run:
@@ -88,11 +90,16 @@ def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: floa
             "coverage": trace.get("coverage"), "trace": trace, "seconds": round(seconds, 2)}
 
 
-def run_question(question: str, retriever, system: str, progress=None, router: bool = False) -> dict:
-    """Answer one question with the chosen system; progress(event) gets the live stages."""
+def run_question(question: str, retriever, system: str, progress=None, router: bool = False,
+                 wide: bool = False) -> dict:
+    """Answer one question with the chosen system; progress(event) gets the live stages.
+    wide=True forces the wide map-reduce path (manual override)."""
     emit = progress or (lambda e: None)
     t0 = time.time()
-    if system == "baseline":
+    if wide:
+        out = agent.run(question, retriever, progress=emit, wide=True)
+        out["trace"]["retrieved"] = out["retrieved"]
+    elif system == "baseline":
         emit({"stage": "retrieving", "sub": 1, "of": 1, "query": question})
         rtrace: dict = {}
         chunks = retriever.retrieve(question, None, config.FINAL_K, rtrace)
@@ -118,6 +125,7 @@ def load_retriever():
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
+    wide: bool = False          # wide-mode checkbox: force the wide path
 
 
 def _sse(event: str, data: dict) -> str:
@@ -152,7 +160,7 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
     @app.get("/health")
     def health() -> dict:
         return {"status": "ok", "system": app.state.system, "reasoning_effort": config.REASONING_EFFORT,
-                "router": app.state.router,
+                "router": app.state.router, "wide_mode": True,
                 "retriever_loaded": app.state.retriever is not None,
                 "busy": app.state.lock.locked(),
                 "models": {"answer": config.LLM_MODEL, "planner": config.PLANNER_MODEL,
@@ -166,12 +174,13 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
         q = _question(req.question)
         with app.state.lock:
             try:
-                return run_question(q, app.state.retriever, app.state.system, router=app.state.router)
+                return run_question(q, app.state.retriever, app.state.system, router=app.state.router,
+                                    wide=req.wide)
             except llm.DailyLimitError as exc:
                 raise HTTPException(503, f"LLM provider limit reached: {exc}") from exc
 
     @app.get("/ask/stream")
-    async def ask_stream(question: str = Query(..., min_length=1, max_length=4000)):
+    async def ask_stream(question: str = Query(..., min_length=1, max_length=4000), wide: bool = False):
         q = _question(question)
         events: queue.Queue = queue.Queue()
         t0 = time.time()
@@ -181,10 +190,10 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
 
         def work() -> None:
             with app.state.lock:
-                progress({"stage": "started", "system": app.state.system})
+                progress({"stage": "started", "system": app.state.system, "wide": wide})
                 try:
                     events.put(("done", run_question(q, app.state.retriever, app.state.system, progress,
-                                                     router=app.state.router)))
+                                                     router=app.state.router, wide=wide)))
                 except Exception as exc:       # reported to the page, not swallowed
                     events.put(("error", {"stage": "error", "message": f"{type(exc).__name__}: {exc}"[:500]}))
 

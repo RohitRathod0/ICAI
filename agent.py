@@ -54,9 +54,9 @@ ROUTES = ("narrow", "compositional", "chain", "wide")
 ROUTE = """You route questions about ICAI CA study material (CA Inter and CA Final) to a retrieval strategy.
 Classify the question as one route:
 - "narrow": one concept, provision, standard or computation, answered from one place.
-- "compositional": 2 to 4 distinct concepts, each needing its own retrieval, combined in one answer.
+- "compositional": a few distinct concepts, each needing its own retrieval, combined in one answer.
 - "chain": one step leads to the next, e.g. a scenario must first be mapped to a legal or accounting term and then that term's rule applied.
-- "wide": the same concept across many documents, frameworks or laws (more than 4 documents), e.g. "related-party transactions under AS, Ind AS, the Companies Act, auditing standards, CARO and GST".
+- "wide": the same concept across 3 or more frameworks, laws or standards, e.g. "related-party transactions under AS, Ind AS, the Companies Act, auditing standards, CARO and GST".
 For "wide" only, also give concepts: 3 to {max_concepts} short search queries, one per framework, law or standard the answer must cover, each naming it as the study material would (e.g. "related party disclosures AS 18", "related party transactions section 188 Companies Act"). For every other route, concepts is [].
 Return only JSON: {{"route": "...", "concepts": [{{"query": "..."}}]}}"""
 
@@ -100,11 +100,16 @@ def plan(question: str, catalog: dict[str, set[str]]) -> tuple[list[dict], dict]
     return subs, resp
 
 
-def route(question: str) -> dict:
-    """Router call: resp gets "route" (one of ROUTES), "concepts" (wide only), "route_raw" and
-    "retried_cut". An unknown route counts as "compositional"; so does a wide route without concepts."""
+WIDE_FORCED_NOTE = ('\n\n(The user chose wide mode for this question: use route "wide" and give the concepts.)')
+
+
+def route(question: str, force_wide: bool = False) -> dict:
+    """Router call: resp gets "route" (one of ROUTES), "concepts" (wide only), "route_raw",
+    "retried_cut" and "forced". An unknown route counts as "compositional"; so does a wide route
+    without concepts. force_wide (the UI's wide-mode override) asks for "wide" in the user message
+    (the ROUTE prompt is unchanged) and always routes wide; with no concepts, the question is one."""
     msgs = [{"role": "system", "content": ROUTE.format(max_concepts=config.WIDE_MAX_CONCEPTS)},
-            {"role": "user", "content": question}]
+            {"role": "user", "content": question + (WIDE_FORCED_NOTE if force_wide else "")}]
     kw = dict(model=config.PLANNER_MODEL, json_mode=True, reasoning_effort=config.ROUTER_REASONING_EFFORT)
     resp = llm.chat(msgs, max_tokens=config.ROUTER_MAX_TOKENS, token_floor=False, **kw)
     retried = resp.get("finish_reason") == "length"
@@ -121,10 +126,12 @@ def route(question: str) -> dict:
     concepts = [{"query": str(c.get("query")).strip()} for c in (raw.get("concepts") or [])
                 if isinstance(c, dict) and str(c.get("query") or "").strip()][: config.WIDE_MAX_CONCEPTS]
     name = raw.get("route") if raw.get("route") in ROUTES else "compositional"
-    if name == "wide" and not concepts:
+    if force_wide:
+        name, concepts = "wide", concepts or [{"query": question}]
+    elif name == "wide" and not concepts:
         name = "compositional"
     resp.update({"route": name, "concepts": concepts if name == "wide" else [],
-                 "route_raw": raw.get("route"), "retried_cut": retried})
+                 "route_raw": raw.get("route"), "retried_cut": retried, "forced": force_wide})
     return resp
 
 
@@ -259,12 +266,13 @@ def _no_progress(event: dict) -> None:
 
 
 def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = True,
-        loop: bool = False, progress=None, routed: bool = False) -> dict:
+        loop: bool = False, progress=None, routed: bool = False, wide: bool = False) -> dict:
     """answer=False stops after retrieval (planner/sufficiency calls only): for cheap recall runs.
     loop=True adds the Phase 5 sufficiency loop after the Phase 4 retrieval.
     progress(event: dict), if given, is called at each stage (the app's live progress stream).
     routed=True asks the router first (its own call): a "wide" question takes wide.run_wide, every
-    other route the unchanged path below (same plan(), loop and answer step as Phase 5)."""
+    other route the unchanged path below (same plan(), loop and answer step as Phase 5).
+    wide=True (manual override) always takes the wide path; the router call only supplies concepts."""
     from retrieve import Retriever
 
     emit = progress or _no_progress
@@ -273,13 +281,14 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     emit({"stage": "planning"})
     catalog = subject_catalog(retriever.chunks)
     routing = None
-    if routed:
-        routing = route(question)
-        emit({"stage": "route", "route": routing["route"], "concepts": routing["concepts"]})
+    if routed or wide:
+        routing = route(question, force_wide=wide)
+        emit({"stage": "route", "route": routing["route"], "concepts": routing["concepts"],
+              "forced": routing.get("forced", False)})
         if routing["route"] == "wide":
-            import wide
+            import wide as wide_path
 
-            out = wide.run_wide(question, routing["concepts"], retriever, answer=answer, progress=emit)
+            out = wide_path.run_wide(question, routing["concepts"], retriever, answer=answer, progress=emit)
             route_tokens = routing["prompt_tokens"] + routing["completion_tokens"]
             out["trace"].update(_route_trace(routing))
             out["tokens"] += route_tokens
@@ -330,7 +339,8 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
 def _route_trace(routing: dict) -> dict:
     return {"route": routing["route"], "route_raw": routing["route_raw"], "concepts": routing["concepts"],
             "route_tokens": routing["prompt_tokens"] + routing["completion_tokens"],
-            "route_seconds": routing["seconds"], "route_retried_cut": routing["retried_cut"]}
+            "route_seconds": routing["seconds"], "route_retried_cut": routing["retried_cut"],
+            "route_forced": routing.get("forced", False)}
 
 
 def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]], retriever, k: int,

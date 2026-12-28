@@ -75,6 +75,8 @@
     <textarea id="q" placeholder="e.g. A truck is overloaded and charged under both the Motor Vehicles Act and a state law. Can it be punished twice?"></textarea>
     <div class="row">
       <button class="primary" id="ask">Ask</button>
+      <label class="meta" title="Force the wide path: one concept across 3 or more standards / laws, each document read separately, then combined, with a coverage report">
+        <input type="checkbox" id="wide"> Wide mode (one concept across many standards / laws)</label>
       <span class="meta" id="status">Answers can take several minutes on the free-tier model endpoints.</span>
       <span class="meta">Elapsed <span class="timer" id="timer">0:00</span></span>
     </div>
@@ -236,7 +238,7 @@ function describe(e) {
     case "following_refs": return `Following references for sub-question ${e.sub}: ${esc(e.nodes.join(", "))} (+${e.added} chunks)`;
     case "rewriting": return `Rewriting sub-question ${e.sub} as <em>${esc(e.query)}</em>`;
     case "answering": return `Writing the answer from ${e.n_sources} sources`;
-    case "route": return `Route: <strong>${esc(e.route)}</strong>` + (e.concepts && e.concepts.length ? ` (${e.concepts.length} concepts)` : "");
+    case "route": return `Route: <strong>${esc(e.route)}</strong>` + (e.concepts && e.concepts.length ? ` (${e.concepts.length} concepts)` : "") + (e.forced ? " (wide mode)" : "");
     case "breadth_retrieving": return `Breadth retrieval, concept ${e.concept} of ${e.of}: <em>${esc(e.query)}</em>`;
     case "docs_found": return `${e.found} documents found; reading the top ${e.mapped}`;
     case "mapping": return `Read document ${e.done} of ${e.of}` + (e.relevant ? "" : " (not relevant)");
@@ -272,7 +274,7 @@ function ask() {
   $("timer").textContent = "0:00";
   timerId = setInterval(() => { $("timer").textContent = fmt((Date.now() - started) / 1000); }, 500);
 
-  es = new EventSource(`/ask/stream?question=${encodeURIComponent(q)}`);
+  es = new EventSource(`/ask/stream?question=${encodeURIComponent(q)}${$("wide").checked ? "&wide=true" : ""}`);
   ["started", "planning", "route", "sub_questions", "retrieving", "sufficiency", "following_refs", "rewriting", "answering",
    "breadth_retrieving", "docs_found", "mapping", "reducing"]
     .forEach((name) => es.addEventListener(name, (m) => addStep(JSON.parse(m.data), "active")));
