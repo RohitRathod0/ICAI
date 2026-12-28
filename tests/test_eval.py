@@ -190,3 +190,44 @@ def test_saved_retrieval_returns_the_run_chunks_in_order(tmp_path, monkeypatch):
     with pytest.raises(KeyError):
         r.retrieve("unknown question")
     assert ev.run_config("baseline", reuse_retrieval=run)["reuse_retrieval"] == "run"
+
+
+# ---------------------------------------------------------------- --eval-set
+def test_eval_set_path_override_run_config_and_default(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    import eval as ev
+
+    monkeypatch.setattr(ev, "EVAL_DIR", tmp_path)
+    default, other = tmp_path / "eval_set.jsonl", tmp_path / "eval_set_final.jsonl"
+    default.write_text('{"qid": "q01"}\n', encoding="utf-8")
+    other.write_text('{"qid": "f01", "type": "final-single"}\n', encoding="utf-8")
+    monkeypatch.setattr(ev, "EVAL_SET", default)
+
+    assert ev.eval_set_path() == default
+    assert ev.eval_set_path(override="eval_set_final.jsonl") == other      # name resolved in EVAL_DIR
+    with pytest.raises(SystemExit):
+        ev.eval_set_path(override="missing.jsonl")
+
+    # the default set adds nothing to the run config (older runs resume unchanged)
+    assert "eval_set" not in ev.run_config("baseline", eval_set=default)
+    cfg = ev.run_config("baseline", eval_set=other)
+    assert cfg["eval_set"] == "eval_set_final.jsonl"
+    with pytest.raises(SystemExit):
+        ev.run_config("baseline", eval_set=Path(__file__))                  # must live in EVAL_DIR
+
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert ev.eval_set_path(run) == other                                    # rescore/rejudge follow the run
+    assert [i["qid"] for i in ev.load_items(ev.eval_set_path(run))] == ["f01"]
+
+
+def test_summarize_reports_final_types():
+    import eval as ev
+
+    row = {"type": "final-composed", "recall": 0.5, "all_gold_hit": False, "citation_pairs": 0,
+           "citation_supported": 0, "tokens": 10, "seconds": 1.0, "correctness": 1.0, "trace": {}}
+    types = {s["type"] for s in ev.summarize([row])}
+    assert {"final-composed", "overall"} <= types

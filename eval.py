@@ -39,7 +39,28 @@ import llm
 from eval_set import CATALOG, EVAL_DIR, EVAL_SET
 
 RUNS_DIR = EVAL_DIR / "runs"
-TYPES = ("single-doc", "cross-doc", "multi-hop", "numerical", "composed")
+TYPES = ("single-doc", "cross-doc", "multi-hop", "numerical", "composed", "final-single", "final-composed")
+
+
+def eval_set_path(run_dir: Path | None = None, override: Path | str | None = None) -> Path:
+    """The eval set: --eval-set if given, else the one recorded in a run's config.json, else EVAL_SET."""
+    if override:
+        path = Path(override)
+        path = path if path.is_absolute() or path.exists() else EVAL_DIR / path
+        if not path.exists():
+            raise SystemExit(f"eval set not found: {override}")
+        return path
+    cfg = Path(run_dir) / "config.json" if run_dir else None
+    if cfg and cfg.exists():
+        name = json.loads(cfg.read_text(encoding="utf-8")).get("eval_set")
+        if name:
+            return EVAL_DIR / name
+    return EVAL_SET
+
+
+def load_items(path: Path) -> list[dict]:
+    with Path(path).open(encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
 
 JUDGE_CORRECTNESS = """You grade answers to ICAI CA exam questions against the official answer.
 Score 1 if the candidate reaches the same conclusion and covers the key points / final figures of the official answer.
@@ -63,7 +84,7 @@ class SavedRetrieval:
 
         self.chunks = {c["chunk_id"]: c for c in load_chunks()}
         rows = [json.loads(l) for l in (run_dir / "results.jsonl").open(encoding="utf-8")]
-        items = {json.loads(l)["qid"]: json.loads(l) for l in EVAL_SET.open(encoding="utf-8")}
+        items = {i["qid"]: i for i in load_items(eval_set_path(run_dir))}
         self.by_question = {items[r["qid"]]["question"]: r["retrieved"] for r in rows if r["qid"] in items}
 
     def retrieve(self, question: str, filters=None, k: int = config.FINAL_K, trace=None) -> list[dict]:
@@ -245,9 +266,14 @@ def summarize(rows: list[dict]) -> list[dict]:
 
 
 def run_config(system: str, k: int = config.FINAL_K, retrieval_only: bool = False,
-               reuse_retrieval: Path | None = None) -> dict:
-    """Settings that must not change within a run (checked when a run is resumed)."""
+               reuse_retrieval: Path | None = None, eval_set: Path | None = None) -> dict:
+    """Settings that must not change within a run (checked when a run is resumed).
+    eval_set is recorded only when it is not the default set, so older runs resume unchanged."""
     cfg = _base_config(system)
+    if eval_set and Path(eval_set).resolve() != EVAL_SET.resolve():
+        if Path(eval_set).resolve().parent != EVAL_DIR.resolve():
+            raise SystemExit(f"--eval-set must be a file in {EVAL_DIR}")
+        cfg["eval_set"] = Path(eval_set).name
     if reuse_retrieval:
         cfg["reuse_retrieval"] = Path(reuse_retrieval).name
     if k != config.FINAL_K:
@@ -299,6 +325,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--system", default="baseline", choices=["baseline", "agent", "phase5"])
     ap.add_argument("--limit", type=int)
+    ap.add_argument("--eval-set", type=Path, metavar="FILE",
+                    help=f"questions file in {EVAL_DIR} (default {EVAL_SET.name}), e.g. eval_set_final.jsonl")
     ap.add_argument("--reviewed-only", action="store_true")
     ap.add_argument("--name", help="run folder name (default: <system>-<timestamp>); "
                                    "an existing folder is resumed")
@@ -343,7 +371,8 @@ def main() -> None:
         rejudge_citations(Path(args.rejudge_citations), everything=args.all_rows)
         return
 
-    items = [json.loads(l) for l in EVAL_SET.open(encoding="utf-8")]
+    set_path = eval_set_path(override=args.eval_set)
+    items = load_items(set_path)
     if args.reviewed_only:
         items = [i for i in items if i.get("reviewed")]
     items = items[: args.limit] if args.limit else items
@@ -354,7 +383,7 @@ def main() -> None:
     # Checkpointing: results.jsonl is appended one question at a time; a rerun with the
     # same --name skips finished questions, but only if the run settings are unchanged.
     cfg_path, results_path = run_dir / "config.json", run_dir / "results.jsonl"
-    cfg = run_config(args.system, args.k, args.retrieval_only, args.reuse_retrieval)
+    cfg = run_config(args.system, args.k, args.retrieval_only, args.reuse_retrieval, set_path)
     if cfg_path.exists():
         saved = json.loads(cfg_path.read_text(encoding="utf-8"))
         changed = {k: (saved.get(k), v) for k, v in cfg.items() if saved.get(k) != v}
@@ -435,7 +464,7 @@ def write_metrics(run_dir: Path, rows: list[dict]) -> list[dict]:
 
 def rescore(run_dir: Path) -> None:
     """Recompute retrieval recall from saved results using the current gold_docs and tags."""
-    gold = {i["qid"]: i for i in (json.loads(l) for l in EVAL_SET.open(encoding="utf-8"))}
+    gold = {i["qid"]: i for i in load_items(eval_set_path(run_dir))}
     catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
     chunks_meta = {c["chunk_id"]: c for c in _load_chunk_meta()}
     rows = [json.loads(l) for l in (run_dir / "results.jsonl").open(encoding="utf-8")]
@@ -487,7 +516,7 @@ def rejudge_correctness(run_dir: Path, qids: list[str]) -> None:
     """Re-judge correctness of saved answers against the current official answers
     (after an official answer is corrected). Answers and retrieval are not re-run."""
     run_dir = run_dir if run_dir.is_dir() else RUNS_DIR / run_dir
-    gold = {i["qid"]: i for i in (json.loads(l) for l in EVAL_SET.open(encoding="utf-8"))}
+    gold = {i["qid"]: i for i in load_items(eval_set_path(run_dir))}
     path = run_dir / "results.jsonl"
     rows = [json.loads(l) for l in path.open(encoding="utf-8")]
     for r in rows:
