@@ -7,7 +7,9 @@ pytest>=8
 torch>=2.4
 sentence-transformers>=3.0
 accelerate>=0.30
-chromadb>=0.5
+chromadb==1.5.9
+opentelemetry-api==1.46.2
+opentelemetry-sdk==1.46.2
 rank_bm25>=0.2.2
 openai>=1.40
 python-dotenv>=1.0
