@@ -42,6 +42,17 @@ WIDE_SYSTEMS = ("baseline", "phase5", "phase6")
 WIDE_LABELS = {**LABELS, "phase6": "Phase 6 (router + wide map-reduce)"}
 DEFAULT_WIDE_RUNS = {"baseline": "baseline-haiku-k12-wide", "phase5": "phase5-haiku-k12-wide",
                      "phase6": "phase6-haiku-k12-wide"}
+WIDE_HELDOUT_N = 3               # written after the router prompt was fixed, not used for tuning
+DEFAULT_HELDOUT_RUNS = {s: f"{r}-heldout" for s, r in DEFAULT_WIDE_RUNS.items()}
+FINAL_N = 11                     # CA Final set, baseline and Phase 5 only
+DEFAULT_FINAL_RUNS = {"baseline": "baseline-haiku-k12-final", "phase5": "phase5-haiku-k12-final"}
+DEFAULT_ROUTER_RUN = "router-pass-haiku"
+TRIED = """Tried and left out: a calculator, worked-example templates and a per-sub-question checklist in the answer step
+(`ANSWER_PROMPT=v4`). On a 7-question pilot correctness did not improve (baseline 0.50 to 0.43, Phase 5 0.43 to 0.29).
+97 of the 105 sums written out in the earlier answers were already right: the errors are method errors (a wrong figure or
+step chosen), which a calculator does not fix. The model also writes the steps without seeing their results, so it cannot
+notice a balance sheet that does not balance. The three parts were tested together, so their separate effects are unknown.
+The code stays in `calc.py` and `templates.py`, off by default. The runs above use `ANSWER_PROMPT=v3`."""
 # recall is LLM-answer-independent: a retrieval-only run can stand in until the full run is done
 DEFAULT_RETRIEVAL_RUNS = {"baseline": "baseline-retrieval-k12", "phase4": "phase4-haiku-k12",
                           "phase5": "phase5-haiku-k12-retrieval"}
@@ -224,9 +235,55 @@ def improved_regressed(runs: dict[str, Run]) -> str:
     return table(header, rows)
 
 
+def paired(a_rows: list[dict], b_rows: list[dict]) -> str:
+    """Phase 5 against the baseline on correctness, question by question."""
+    a = {r["qid"]: r["correctness"] for r in a_rows if r.get("correctness") is not None}
+    both = [(r["qid"], r["correctness"] - a[r["qid"]]) for r in b_rows
+            if r["qid"] in a and r.get("correctness") is not None]
+    up, down = sorted(q for q, d in both if d > 0), sorted(q for q, d in both if d < 0)
+    if not both:
+        return PENDING
+    return (f"Phase 5 vs baseline on {len(both)} questions: better on {len(up)} ({', '.join(up) or 'none'}), "
+            f"worse on {len(down)} ({', '.join(down) or 'none'}), equal on {len(both) - len(up) - len(down)}.")
+
+
+def small_set(set_runs: dict[str, str], n: int, types: tuple[str, ...]) -> str:
+    """Baseline vs Phase 5 on a small set, from the rows: recall / all gold / correctness / citations."""
+    header = ["System", "Type", "n", "Recall", "All gold found", "Correctness", "Citation precision"]
+    out, loaded = [], {}
+    for s, run in set_runs.items():
+        rr = load_rows(run)
+        if len(rr) < n:
+            out.append([f"{LABELS[s]} `{run}` ({len(rr)}/{n})", *([PENDING] * (len(header) - 1))])
+            continue
+        loaded[s] = rr
+        for t in (*types, "overall"):
+            sel = [r for r in rr if t in ("overall", r["type"])]
+            pairs = sum(r.get("citation_pairs") or 0 for r in sel)
+            out.append([LABELS[s], t, str(len(sel)), num(mean([r["recall"] for r in sel])),
+                        num(mean([float(r["all_gold_hit"]) for r in sel])),
+                        num(mean([r["correctness"] for r in sel if r.get("correctness") is not None])),
+                        num(sum(r.get("citation_supported") or 0 for r in sel) / pairs) if pairs else "n/a"])
+    text = table(header, out)
+    if len(loaded) == 2:
+        text += "\n\nCorrectness. " + paired(loaded["baseline"], loaded["phase5"])
+    return text
+
+
+def router(run: str | None) -> str:
+    """Confusion table and verdict of a router pass (router_pass.py wrote them)."""
+    path = RUNS_DIR / run / "confusion.md" if run else None
+    return path.read_text(encoding="utf-8").strip() if path and path.exists() else PENDING
+
+
+def usd_per_q(rows: list[dict]) -> str:
+    vals = [r["cost_usd"] for r in rows if r.get("cost_usd") is not None]
+    return f"{mean(vals):.4f}" if vals else "n/a"
+
+
 def costs(runs: dict[str, Run]) -> str:
     header = ["Run", "Seconds per question", "Tokens per question", "Truncation retries",
-              "Planner fallback rate", "Sufficiency checks per question"]
+              "Planner fallback rate", "Sufficiency checks per question", "USD per question (with judging)"]
     rows = []
     seen = set()
     for s in SYSTEMS:
@@ -237,7 +294,7 @@ def costs(runs: dict[str, Run]) -> str:
             o = m.get(("all", "overall"), {})
             rows.append([f"`{name}`", num(o.get("seconds_per_q"), 0), num(o.get("tokens_per_q"), 0),
                          num(o.get("truncation_retries"), 0), num(o.get("plan_fallback_rate")),
-                         num(o.get("checks_per_q"))])
+                         num(o.get("checks_per_q")), usd_per_q(load_rows(name))])
     return table(header, rows) if rows else PENDING
 
 
@@ -264,7 +321,7 @@ def slots_hit(row: dict) -> tuple[int, int]:
     return round(row["recall"] * n), n
 
 
-def wide(wide_runs: dict[str, str]) -> str:
+def wide(wide_runs: dict[str, str], n: int = WIDE_N) -> str:
     """Wide set: recall over every chunk the system scored (k for baseline / Phase 5; every chunk
     sent to the map step for the wide path), all-gold-hit, gold slots covered, slot-averaged correctness."""
     header = ["System", "Chunks scored per q", "Recall", "All gold found", "Slots covered",
@@ -274,8 +331,8 @@ def wide(wide_runs: dict[str, str]) -> str:
         run = wide_runs.get(s)
         rr = load_rows(run)
         label = f"{WIDE_LABELS[s]} `{run}`" if run else WIDE_LABELS[s]
-        if len(rr) < WIDE_N:
-            rows.append([label + f" ({len(rr)}/{WIDE_N})", *([PENDING] * (len(header) - 1))])
+        if len(rr) < n:
+            rows.append([label + f" ({len(rr)}/{n})", *([PENDING] * (len(header) - 1))])
             continue
         h = [slots_hit(r) for r in rr]
         judged = [r["correctness"] for r in rr if r.get("correctness") is not None]
@@ -299,11 +356,16 @@ def wide(wide_runs: dict[str, str]) -> str:
     return "\n\n".join(out)
 
 
-def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None) -> str:
+def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None, heldout_runs: dict[str, str] | None = None,
+          final_runs: dict[str, str] | None = None, router_run: str | None = DEFAULT_ROUTER_RUN) -> str:
     status = "; ".join(f"{s}: {runs[s].status()}" for s in SYSTEMS)
     k = same_k([n for s in SYSTEMS for n in ((runs[s].run if runs[s].rows else None), runs[s].r_name)])
     wide_runs = DEFAULT_WIDE_RUNS if wide_runs is None else wide_runs
-    wide_k = same_k([wide_runs.get(s) for s in ("baseline", "phase5")])      # the wide path has no fixed k
+    heldout_runs = DEFAULT_HELDOUT_RUNS if heldout_runs is None else heldout_runs
+    final_runs = DEFAULT_FINAL_RUNS if final_runs is None else final_runs
+    # the wide path has no fixed k
+    wide_k = same_k([r.get(s) for r in (wide_runs, heldout_runs) for s in ("baseline", "phase5")])
+    final_k = same_k(list(final_runs.values()))
     parts = [
         START,
         "<!-- Generated by make_report.py; edit that script, not this section. -->",
@@ -320,11 +382,19 @@ def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None) -> str:
         "### By number of gold documents\n\n" + buckets(runs, k),
         "### Key questions\n\n" + key_questions(runs),
         "### Improved / regressed questions (recall)\n\n" + improved_regressed(runs),
+        "### Correctness, question by question\n\n" + paired(runs["baseline"].rows, runs["phase5"].rows),
         "### Cost and latency\n\n" + costs(runs),
         "### Wide questions (5, one concept across 3-6 chapters)\n\nRecall is over every chunk the system "
         f"scored: the {wide_k} sent to the answer step for baseline / Phase 5, every chunk sent to the map step for the "
         "wide path. Correctness is judged per framework slot (0 / 0.5 / 1 each) and averaged.\n\n"
         + wide(wide_runs),
+        "### Wide questions, held out (3)\n\nWritten after the router prompt was fixed and not used for tuning. "
+        "Their keys were not reviewed by a person.\n\n" + wide(heldout_runs, WIDE_HELDOUT_N),
+        f"### CA Final ({FINAL_N} questions, k = {final_k})\n\n"
+        + small_set(final_runs, FINAL_N, ("final-single", "final-composed")),
+        "### Router\n\nRoute chosen vs question type, over every eval question (Inter, Final, wide, held out). Only the wide "
+        "route changes what the system does.\n\n" + router(router_run),
+        "### What we tried\n\n" + TRIED.replace("\n", " "),
         END,
     ]
     return "\n\n".join(p for p in parts if p)

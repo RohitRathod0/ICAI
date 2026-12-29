@@ -83,3 +83,28 @@ def test_wide_table_recall_slots_and_routes(tmp_path, monkeypatch):
     assert "`p5w` (2/5) | _pending_" in out
     assert "(routes: w01 compositional, w02 wide" in out and "| 60 | 1.00 | 1.00 | 10/10 | 0.75 | n/a | 100 |" in out
     assert "| w01 | 1/2 slots, correct 0.25 | _pending_ | 2/2 slots, correct 0.75 |" in out
+
+
+def test_final_set_paired_correctness_router_and_note(tmp_path, monkeypatch):
+    monkeypatch.setattr(mr, "RUNS_DIR", tmp_path)
+
+    def write(name, scores):
+        d = tmp_path / name
+        d.mkdir()
+        rows = [{"qid": f"f{i + 1:02d}", "type": "final-composed" if i > 7 else "final-single", "recall": 1.0,
+                 "all_gold_hit": True, "correctness": c, "citation_pairs": 4, "citation_supported": 3, "cost_usd": 0.004}
+                for i, c in enumerate(scores)]
+        (d / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    write("bf", [0.5] * 11)
+    write("pf", [1.0, 0.0, None] + [0.5] * 8)
+    out = mr.small_set({"baseline": "bf", "phase5": "pf"}, 11, ("final-single", "final-composed"))
+    assert "| Baseline (hybrid, single shot) | final-composed | 3 | 1.00 | 1.00 | 0.50 | 0.75 |" in out
+    assert "on 10 questions: better on 1 (f01), worse on 1 (f02), equal on 8." in out      # a missing score is left out
+    assert "`pf` (11/12) | _pending_" in mr.small_set({"phase5": "pf"}, 12, ())
+    assert mr.usd_per_q(mr.load_rows("bf")) == "0.0040"
+    (tmp_path / "rp").mkdir()
+    (tmp_path / "rp" / "confusion.md").write_text("ROUTER TABLE\n", encoding="utf-8")
+    runs = {s: mr.Run(s, None, None) for s in mr.SYSTEMS}
+    text = mr.build(runs, router_run="rp", final_runs={"baseline": "bf", "phase5": "pf"})
+    assert "ROUTER TABLE" in text and "97 of the 105 sums" in text and "### Wide questions, held out (3)" in text
