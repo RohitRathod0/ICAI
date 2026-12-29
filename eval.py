@@ -375,11 +375,15 @@ def answer_model(cfg: dict) -> str:
 
 
 def _base_config(system: str) -> dict:
+    from llm import provider_of
+
     cfg = {"system": system, "roles": roles(system), "llm": config.LLM_MODEL, "reasoning_effort": config.REASONING_EFFORT,
             "judge": config.JUDGE_MODEL, "judge_reasoning_effort": config.JUDGE_REASONING_EFFORT,
             "embed": config.EMBED_MODEL_HUB, "rerank": config.RERANK_MODEL_HUB, "k": config.FINAL_K,
             "rerank_max_length": config.RERANK_MAX_LENGTH,
-            "prompt_token_budget": config.PROMPT_TOKEN_BUDGET,
+            "prompt_token_budget": ({"sources": config.HAIKU_SOURCE_TOKEN_BUDGET}
+                                    if provider_of(config.LLM_MODEL) == "anthropic"
+                                    else config.PROMPT_TOKEN_BUDGET),
             "judge_prompts": hashlib.sha1((JUDGE_CORRECTNESS + JUDGE_CITATIONS).encode()).hexdigest()[:10]}
     if system == "phase5":
         import agent

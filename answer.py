@@ -81,10 +81,17 @@ def _n_tokens(text: str) -> int:
     return len(tiktoken.get_encoding(config.TOKENIZER).encode(text))
 
 
-def build_user_prompt(question: str, chunks: list[dict],
-                      budget: int = config.PROMPT_TOKEN_BUDGET) -> tuple[str, list[dict]]:
-    """Drop the lowest-ranked chunks until system + user prompt fit the budget (keeps >= 1)."""
+def build_user_prompt(question: str, chunks: list[dict], budget: int | None = None,
+                      model: str = config.LLM_MODEL) -> tuple[str, list[dict]]:
+    """Drop the lowest-ranked chunks until the prompt fits (keeps >= 1). For Haiku the sources may
+    take HAIKU_SOURCE_TOKEN_BUDGET; for the others system + user must fit PROMPT_TOKEN_BUDGET, or
+    `budget` if given."""
     chunks = list(chunks)
+    if budget is None and llm.provider_of(model) == "anthropic":
+        while len(chunks) > 1 and _n_tokens(format_sources(chunks)) > config.HAIKU_SOURCE_TOKEN_BUDGET:
+            chunks.pop()
+        return f"Sources:\n\n{format_sources(chunks)}\n\n===\n\nQuestion: {question}", chunks
+    budget = budget or config.PROMPT_TOKEN_BUDGET
     while True:
         user = f"Sources:\n\n{format_sources(chunks)}\n\n===\n\nQuestion: {question}"
         if len(chunks) <= 1 or _n_tokens(SYSTEM) + _n_tokens(user) <= budget:
@@ -93,7 +100,7 @@ def build_user_prompt(question: str, chunks: list[dict],
 
 
 def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -> dict:
-    user, sent = build_user_prompt(question, chunks)
+    user, sent = build_user_prompt(question, chunks, model=model)
     resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
                     model=model, role="answer")
     retried = False

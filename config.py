@@ -69,6 +69,9 @@ FINAL_K = 8
 # rejects a request whose prompt plus expected output passes 8,000 tokens/minute, so the
 # lowest-ranked sources are dropped until the prompt fits. Same budget for every system.
 PROMPT_TOKEN_BUDGET = 6000
+# Haiku answers have no tokens-per-minute squeeze: the budget covers the sources only (cl100k
+# tokens); the system prompt and the question come on top. The 6,000 total stays for the others.
+HAIKU_SOURCE_TOKEN_BUDGET = 10_000
 # Groq counts prompt + max_tokens against tokens-per-minute: max_tokens is shrunk so the
 # request fits (llm.fit_max_tokens). 0 disables. MARGIN covers chat-template overhead
 # and tokenizer differences (Groq's count ran ~170 above cl100k on q13).

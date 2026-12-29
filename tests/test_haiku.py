@@ -314,3 +314,30 @@ def test_missing_scores_excluded_and_counted():
     m = next(x for x in ev.summarize(rows) if x["subset"] == "all" and x["type"] == "overall")
     assert m["correctness"] == 1.0 and m["citation_precision"] == 0.5
     assert m["judge_missing_correctness"] == 1 and m["judge_missing_citations"] == 1
+
+
+def _chunks(n, words):
+    return [{"chunk_id": f"c{i}", "text": "tax " * words, "level": "CA Inter", "subject": "Accounts", "part": None,
+             "doc_type": "study_material", "chapter": 1, "unit": None, "para_no": "1", "labels": [],
+             "page_start": 1, "doc_id": "d", "heading_path": []} for i in range(n)]
+
+
+def test_haiku_source_budget():
+    """12 chunks of ~700 tokens all fit; oversized sources are trimmed to 10,000 tokens, lowest rank
+    first; a long question does not cost sources. Other providers keep the 6,000 total."""
+    import answer
+    m = "claude-haiku-5-5"
+    assert len(answer.build_user_prompt("Q " * 3000, _chunks(12, 700), model=m)[1]) == 12
+    user, sent = answer.build_user_prompt("Q?", _chunks(20, 1500), model=m)
+    assert [c["chunk_id"] for c in sent] == [f"c{i}" for i in range(6)]
+    assert answer._n_tokens(user) < 10_100
+    user, sent = answer.build_user_prompt("Q?", _chunks(12, 700), model="openai/gpt-oss-120b")
+    assert len(sent) < 12 and answer._n_tokens(answer.SYSTEM) + answer._n_tokens(user) <= 6000
+
+
+def test_run_config_records_the_budget_in_use(monkeypatch):
+    import eval as ev
+    monkeypatch.setattr(config, "LLM_MODEL", "claude-haiku-5-5")
+    assert ev._base_config("baseline")["prompt_token_budget"] == {"sources": 10_000}
+    monkeypatch.setattr(config, "LLM_MODEL", "openai/gpt-oss-120b")
+    assert ev._base_config("baseline")["prompt_token_budget"] == 6000
