@@ -206,3 +206,37 @@ def test_sufficiency_check_sees_the_whole_chunk(monkeypatch):
     subs = [{"query": "q", "level": None, "subjects": [], "framework": None}]
     agent.check_sufficiency("Q", subs, [[_t("a", "d", "x" * 5000 + " absoluta sententia")]], 2)
     assert "absoluta sententia" in seen[0]
+
+
+def _ids(chunks):
+    return [c["chunk_id"] for c in chunks]
+
+
+def test_select_keeps_the_baselines_top_8_and_adds_4():
+    base = [_t(f"b{i}", f"d{i // 3}") for i in range(12)]
+    subs = [[_t("b1", "d0"), _t("s1", "x"), _t("s2", "x")], [_t("s3", "d0"), _t("s4", "y"), _t("s5", "y")]]
+    got = _ids(agent.select(base, subs, 12))
+    assert got[:8] == [f"b{i}" for i in range(8)]                  # the baseline's own top 8, in order
+    assert got[8:] == ["s1", "s4", "s2", "s5"]                     # b1 is a duplicate; s3's document is full
+    one = _ids(agent.select(base, [[_t("b0", "d0"), _t("s1", "x")]], 12))
+    assert one == [f"b{i}" for i in range(8)] + ["s1", "b8", "b9", "b10"]     # free slots: the next base hits
+
+
+def test_phase5_never_loses_a_baseline_top_8_chunk(monkeypatch):
+    """However the plan and loop turn out, the answer step gets the baseline's top 8 first."""
+    base = [_t(f"b{i}", f"d{i}") for i in range(12)]
+    other = [_t(f"s{i}", "z") for i in range(12)]
+
+    class R:
+        chunks = {}
+
+        def retrieve(self, query, filters=None, k=12, trace=None):
+            return (base if query == "Q" else other)[:k]
+    monkeypatch.setattr(agent, "subject_catalog", lambda chunks: {})
+    monkeypatch.setattr(agent, "plan", lambda q, c: (
+        [{"query": "s", "level": None, "subjects": [], "framework": None}],
+        {"fallback": False, "prompt_tokens": 1, "completion_tokens": 1, "seconds": 0.0}))
+    _fake_checks(monkeypatch, [[{"i": 1, "covered": True}]])
+    out = agent.run("Q", R(), k=12, answer=False, loop=True)
+    assert out["retrieved"] == _ids(base[:8]) + ["s0", "s1", "s2", "b8"]      # 3 per document, then base
+    assert out["trace"]["phase4_retrieved"] == out["retrieved"] and out["trace"]["base_retrieved"] == _ids(base)

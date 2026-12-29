@@ -2,6 +2,8 @@
 import csv
 import json
 
+import pytest
+
 import make_report as mr
 
 
@@ -42,6 +44,14 @@ def test_report_tables_placeholders_and_readme_markers(tmp_path, monkeypatch):
     assert "q18: " in out and "recall 1.00" in out
     assert "| Phase 5 (+ refs / sufficiency loop) | q18 | none |" in out        # improved / regressed
     assert "(n=17)" in out                                                     # 3+ gold bucket: 50 // 3 rows
+
+    assert "Recall@12" in out and "same budget of 12 chunks" in out            # no saved k: the current one
+    (tmp_path / "base" / "config.json").write_text('{"k": 12}', encoding="utf-8")
+    (tmp_path / "p5r" / "config.json").write_text('{"k": 8}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="chunks per question differ"):
+        mr.build(runs)
+    (tmp_path / "base" / "config.json").write_text('{"k": 8}', encoding="utf-8")
+    assert "Recall@8" in mr.build(runs)                                        # old runs, labelled as such
 
     readme = tmp_path / "README.md"
     readme.write_text(f"intro\n\n{mr.START}\nSTALE-SECTION\n{mr.END}\n\nafter\n", encoding="utf-8")

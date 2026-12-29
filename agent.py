@@ -5,14 +5,16 @@
   2. Retrieve: one hybrid retrieval per sub-question. A filtered search that returns fewer
      than k chunks is topped up from an unfiltered one; a framework (AS / Ind AS) drops
      chunks of the other framework instead of filtering, so audit/law chunks survive.
-  3. Merge: round-robin over the per-sub-question rankings, deduplicated, at most
-     MAX_PER_DOC chunks per doc, FINAL_K chunks in all (the baseline's budget).
+  3. Select FINAL_K chunks in all (the baseline's budget): first the baseline's own top
+     FINAL_K - SUB_SLOTS for the original question, so nothing it ranks there can be lost, then
+     SUB_SLOTS from a round-robin over the per-sub-question rankings; deduplicated, at most
+     MAX_PER_DOC chunks per doc.
   4. Answer: the baseline's answer step, unchanged, so only retrieval differs.
 
 Phase 5 (run(..., loop=True)): after step 3, a sufficiency check marks each sub-question
 covered or missing (with the technical term it needs). A missing sub-question first follows
 reference nodes (refs.py) found in its chunks; if that adds nothing, its rewritten technical
-query is retrieved instead. At most MAX_HOPS rounds, then the same merge to FINAL_K and the
+query is retrieved instead. At most MAX_HOPS rounds, then the same selection and the
 same answer step.
 
 Usage:
@@ -32,6 +34,8 @@ LEVELS = ("CA Inter", "CA Final")
 MAX_SUBQ = 4
 MAX_HOPS = 3                 # Phase 5: expansion rounds after the Phase 4 retrieval
 MAX_NODES_PER_HOP = 2        # reference nodes followed per missing sub-question per hop
+SUB_SLOTS = 4                # of the k final chunks; the rest are the original question's top hits
+CHECK_CHUNKS = 8             # chunks shown per sufficiency check, shared by the sub-questions
 # How the loop treats evidence; recorded in run_config so runs with other loop logic never mix.
 LOOP_CONFIG = {"sufficiency_text": "full_chunk", "after_expansion": "rerank_union_per_sub_question"}
 
@@ -244,9 +248,20 @@ def expand_sub(retriever, sub: dict, rank: list[dict], verdict: dict, followed: 
     return added, nodes
 
 
-def merge(rankings: list[list[dict]], k: int) -> list[dict]:
-    """Round-robin over the rankings, deduplicated, at most MAX_PER_DOC per doc."""
-    out, seen, per_doc = [], set(), {}
+def select(base: list[dict], rankings: list[list[dict]], k: int) -> list[dict]:
+    """The original question's top k - SUB_SLOTS chunks, then sub-question chunks; slots the
+    sub-questions cannot fill go to the original question's next hits."""
+    out = merge(rankings, k, base[: max(0, k - SUB_SLOTS)])
+    return merge([base], k, out) if len(out) < k else out
+
+
+def merge(rankings: list[list[dict]], k: int, start: list[dict] = ()) -> list[dict]:
+    """`start`, then round-robin over the rankings, deduplicated, at most MAX_PER_DOC per doc."""
+    out, seen, per_doc = list(start), {c["chunk_id"] for c in start}, {}
+    for c in start:
+        per_doc[c["doc_id"]] = per_doc.get(c["doc_id"], 0) + 1
+    if len(out) >= k:
+        return out[:k]
     for rank in range(max((len(r) for r in rankings), default=0)):
         for r in rankings:
             if rank >= len(r):
@@ -297,6 +312,8 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
             return out
     subs, plan_resp = plan(question, catalog)
     emit({"stage": "sub_questions", "sub_questions": subs, "plan_fallback": plan_resp["fallback"]})
+    base_trace: dict = {}
+    base = retriever.retrieve(question, None, k, base_trace)          # exactly the baseline's search
     rankings, sub_traces, keeps = [], [], []
     for i, sub in enumerate(subs, 1):
         emit({"stage": "retrieving", "sub": i, "of": len(subs), "query": sub["query"]})
@@ -305,9 +322,9 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
         sub_traces.append({**sub, "retrieval": tr})
         other = {"AS": "Ind AS", "Ind AS": "AS"}.get(sub["framework"])
         keeps.append(lambda c, other=other: not other or c.get("framework") != other)
-    chunks = merge(rankings, k)
+    chunks = select(base, rankings, k)
     plan_tokens = plan_resp["prompt_tokens"] + plan_resp["completion_tokens"]
-    trace = {"plan": sub_traces, "n_sub_questions": len(subs), "plan_fallback": plan_resp["fallback"],
+    trace = {"base_retrieved": [c["chunk_id"] for c in base], "plan": sub_traces, "n_sub_questions": len(subs), "plan_fallback": plan_resp["fallback"],
              "plan_tokens": plan_tokens, "plan_seconds": plan_resp["seconds"]}
     if routing:
         trace.update(_route_trace(routing))
@@ -318,7 +335,7 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
         rankings, loop_trace, loop_tokens = sufficiency_loop(question, subs, rankings, retriever, k, keeps,
                                                              progress=emit)
         trace.update(loop_trace)
-        chunks = merge(rankings, k)
+        chunks = select(base, rankings, k)
     if not answer:
         return {"question": question, "answer": None, "raw_answer": None, "sources_sent": None,
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace,
@@ -349,7 +366,7 @@ def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]]
                      keeps: list, progress=None) -> tuple[list[list[dict]], dict, int]:
     """Check -> expand/rewrite missing sub-questions, at most MAX_HOPS rounds."""
     emit = progress or _no_progress
-    show = max(2, min(4, k // len(subs)))        # about what each sub-question gets in the merge
+    show = max(2, min(4, CHECK_CHUNKS // len(subs)))
     followed: set[str] = set()
     used_rewrites: set[str] = set()
     hops, tokens = [], 0

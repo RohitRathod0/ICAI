@@ -81,6 +81,12 @@ Return JSON: {"verdicts": [{"claim": <claim number>, "source": <source number>, 
 # --------------------------------------------------------------------------
 # systems under test
 # --------------------------------------------------------------------------
+def run_k(run_dir: Path) -> int:
+    """Chunks per question of a saved run (8 before k was raised, and in configs without it)."""
+    path = Path(run_dir) / "config.json"
+    return int((json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}).get("k") or 8)
+
+
 class SavedRetrieval:
     """Stands in for the Retriever when a run reuses another run's retrieved chunks:
     chunk text only, no BM25 / dense / reranker models (no GPU)."""
@@ -88,6 +94,7 @@ class SavedRetrieval:
         from index import load_chunks
 
         self.chunks = {c["chunk_id"]: c for c in load_chunks()}
+        self.k, self.name = run_k(run_dir), run_dir.name
         rows = [json.loads(l) for l in (run_dir / "results.jsonl").open(encoding="utf-8")]
         items = {i["qid"]: i for i in load_items(eval_set_path(run_dir))}
         self.by_question = {items[r["qid"]]["question"]: r["retrieved"] for r in rows if r["qid"] in items}
@@ -95,6 +102,8 @@ class SavedRetrieval:
     def retrieve(self, question: str, filters=None, k: int = config.FINAL_K, trace=None) -> list[dict]:
         if question not in self.by_question:
             raise KeyError("question not in the reused retrieval run")
+        if k > self.k:
+            raise SystemExit(f"--reuse-retrieval: {self.name} saved {self.k} chunks per question, this run needs {k}")
         return [self.chunks[c] for c in self.by_question[question][:k]]
 
 
@@ -385,6 +394,9 @@ def _base_config(system: str) -> dict:
                                     if provider_of(config.LLM_MODEL) == "anthropic"
                                     else config.PROMPT_TOKEN_BUDGET),
             "judge_prompts": hashlib.sha1((JUDGE_CORRECTNESS + JUDGE_CITATIONS).encode()).hexdigest()[:10]}
+    if system in ("agent", "phase5", "phase6"):
+        import agent
+        cfg["sub_slots"] = agent.SUB_SLOTS       # the other k - sub_slots come from the original question
     if system == "phase5":
         import agent
         cfg["agent_prompts"] = hashlib.sha1((agent.PLANNER + agent.SUFFICIENCY).encode()).hexdigest()[:10]
@@ -730,6 +742,9 @@ def compare(base: str, new: str) -> list[dict]:
     ma, mb = (answer_model(json.loads((d / "config.json").read_text(encoding="utf-8"))) for d in (base_dir, new_dir))
     if ma != mb:
         raise SystemExit(f"Refusing to compare: answer model differs ({base}: {ma}, {new}: {mb}).")
+    if run_k(base_dir) != run_k(new_dir):
+        raise SystemExit(f"Refusing to compare: chunks per question differ ({base}: {run_k(base_dir)}, "
+                         f"{new}: {run_k(new_dir)}).")
     common = sorted(set(a) & set(b))
     sa = {(s["subset"], s["type"]): s for s in summarize([a[q] for q in common])}
     sb = {(s["subset"], s["type"]): s for s in summarize([b[q] for q in common])}

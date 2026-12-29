@@ -10,6 +10,9 @@ Usage:
     python make_report.py --print         # print the section instead
     python make_report.py --runs baseline=baseline-nv phase4=phase4-nv phase5=phase5-nv \
         --retrieval-runs phase5=phase5-nv-retrieval
+
+Systems are compared at the same number of chunks per question (config.FINAL_K, or the k of the
+given runs): runs with different k are refused.
 """
 from __future__ import annotations
 
@@ -32,15 +35,17 @@ LABELS = {"baseline": "Baseline (hybrid, single shot)", "phase4": "Phase 4 (deco
 KEY_QUESTIONS = {"q18": "overloaded truck, two laws: needs the double-jeopardy term",
                  "q14": "long numerical answer (truncation case)",
                  "q26": "multi-hop chain"}
-DEFAULT_RUNS = {"baseline": "baseline-nv", "phase4": "phase4-nv", "phase5": "phase5-nv"}
+DEFAULT_RUNS = {"baseline": "baseline-haiku-k12", "phase4": "phase4-haiku-k12", "phase5": "phase5-haiku-k12"}
 # wide questions (one concept across many chapters): run per system, scored per gold slot
 WIDE_N = 5
 WIDE_SYSTEMS = ("baseline", "phase5", "phase6")
 WIDE_LABELS = {**LABELS, "phase6": "Phase 6 (router + wide map-reduce)"}
-DEFAULT_WIDE_RUNS = {"baseline": "baseline-nv-wide", "phase5": "phase5-nv-wide", "phase6": "phase6-nv-wide"}
+DEFAULT_WIDE_RUNS = {"baseline": "baseline-haiku-k12-wide", "phase5": "phase5-haiku-k12-wide",
+                     "phase6": "phase6-haiku-k12-wide"}
 # recall is LLM-answer-independent: a retrieval-only run can stand in until the full run is done
-DEFAULT_RETRIEVAL_RUNS = {"baseline": "baseline-retrieval", "phase4": "phase4-nv",
-                          "phase5": "phase5-nv-retrieval"}
+DEFAULT_RETRIEVAL_RUNS = {"baseline": "baseline-retrieval-k12", "phase4": "phase4-haiku-k12",
+                          "phase5": "phase5-haiku-k12-retrieval"}
+OLD_K = 8                       # runs saved before config.FINAL_K was raised to 12
 
 
 # ---------------------------------------------------------------- loading
@@ -50,6 +55,23 @@ def load_rows(run: str | None) -> list[dict]:
         return []
     with path.open(encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
+
+
+def run_k(run: str | None) -> int | None:
+    """Chunks per question of a run; None when the run does not exist or has no config."""
+    path = RUNS_DIR / run / "config.json" if run else None
+    if not path or not path.exists():
+        return None
+    return int(json.loads(path.read_text(encoding="utf-8")).get("k") or OLD_K)
+
+
+def same_k(names: list[str | None]) -> int:
+    """The one k all these runs share (config.FINAL_K when none exists yet); refuses a mix."""
+    ks = {n: k for n in names if (k := run_k(n)) is not None}
+    if len(set(ks.values())) > 1:
+        raise SystemExit("Refusing to report: chunks per question differ ("
+                         + ", ".join(f"{n}: {k}" for n, k in ks.items()) + ")")
+    return next(iter(ks.values()), config.FINAL_K)
 
 
 def load_metrics(run: str | None) -> dict[tuple[str, str], dict]:
@@ -124,10 +146,10 @@ def mean(xs: list[float]) -> float | None:
 
 
 # ---------------------------------------------------------------- sections
-def per_type(runs: dict[str, Run], subset: str) -> str:
+def per_type(runs: dict[str, Run], subset: str, k: int) -> str:
     header = ["System", *[t for t in TYPES]]
     blocks = []
-    for metric, label, source in (("recall_at_k", "Recall@8 (chapter level)", "r"),
+    for metric, label, source in (("recall_at_k", f"Recall@{k} (chapter level)", "r"),
                                   ("all_gold_hit", "All gold docs found", "r"),
                                   ("correctness", "Answer correctness (judge, 0-1)", "a"),
                                   ("citation_precision", "Citation precision", "a")):
@@ -146,7 +168,7 @@ def per_type(runs: dict[str, Run], subset: str) -> str:
     return (f"Questions per type: {ns}.\n\n" if ns else "") + "\n\n".join(blocks)
 
 
-def buckets(runs: dict[str, Run]) -> str:
+def buckets(runs: dict[str, Run], k: int) -> str:
     header = ["System", "1 gold doc", "2 gold docs", "3+ gold docs"]
     rows = []
     for s in SYSTEMS:
@@ -160,7 +182,7 @@ def buckets(runs: dict[str, Run]) -> str:
             cells.append(f"{num(mean([r['recall'] for r in sel]))} / {num(mean([float(r['all_gold_hit']) for r in sel]))} (n={len(sel)})"
                          if sel else "n/a")
         rows.append([LABELS[s], *cells])
-    return "Recall@8 / all-gold-found, by how many documents the gold answer needs:\n\n" + table(header, rows)
+    return f"Recall@{k} / all-gold-found, by how many documents the gold answer needs:\n\n" + table(header, rows)
 
 
 def key_questions(runs: dict[str, Run]) -> str:
@@ -243,7 +265,7 @@ def slots_hit(row: dict) -> tuple[int, int]:
 
 
 def wide(wide_runs: dict[str, str]) -> str:
-    """Wide set: recall over every chunk the system scored (k = 8 for baseline / Phase 5; every chunk
+    """Wide set: recall over every chunk the system scored (k for baseline / Phase 5; every chunk
     sent to the map step for the wide path), all-gold-hit, gold slots covered, slot-averaged correctness."""
     header = ["System", "Chunks scored per q", "Recall", "All gold found", "Slots covered",
               "Correctness (slot avg)", "Citation precision", "Seconds per q"]
@@ -279,26 +301,30 @@ def wide(wide_runs: dict[str, str]) -> str:
 
 def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None) -> str:
     status = "; ".join(f"{s}: {runs[s].status()}" for s in SYSTEMS)
+    k = same_k([n for s in SYSTEMS for n in ((runs[s].run if runs[s].rows else None), runs[s].r_name)])
+    wide_runs = DEFAULT_WIDE_RUNS if wide_runs is None else wide_runs
+    wide_k = same_k([wide_runs.get(s) for s in ("baseline", "phase5")])      # the wide path has no fixed k
     parts = [
         START,
         "<!-- Generated by make_report.py; edit that script, not this section. -->",
         f"Runs: {status}.",
         roles(runs),
-        "Recall is chapter level at k = 8 (a gold document counts as found when a chunk from its "
+        f"Every system gets the same budget of {k} chunks per question. "
+        f"Recall is chapter level at k = {k} (a gold document counts as found when a chunk from its "
         "chapter/unit is retrieved). Correctness is judged 0 / 0.5 / 1 against the official "
         "answer; citation precision is the share of (claim, cited source) pairs the judge finds "
         "supported. Phase 4 is derived from Phase 5's pre-loop retrieval (same plan), so it has "
         "recall only.",
-        "### All 50 questions, per type\n\n" + per_type(runs, "all"),
-        "### Excluding the 3 Act-mismatch questions\n\n" + per_type(runs, "excl_act_mismatch"),
-        "### By number of gold documents\n\n" + buckets(runs),
+        "### All 50 questions, per type\n\n" + per_type(runs, "all", k),
+        "### Excluding the 3 Act-mismatch questions\n\n" + per_type(runs, "excl_act_mismatch", k),
+        "### By number of gold documents\n\n" + buckets(runs, k),
         "### Key questions\n\n" + key_questions(runs),
         "### Improved / regressed questions (recall)\n\n" + improved_regressed(runs),
         "### Cost and latency\n\n" + costs(runs),
         "### Wide questions (5, one concept across 3-6 chapters)\n\nRecall is over every chunk the system "
-        "scored: the 8 sent to the answer step for baseline / Phase 5, every chunk sent to the map step for the "
+        f"scored: the {wide_k} sent to the answer step for baseline / Phase 5, every chunk sent to the map step for the "
         "wide path. Correctness is judged per framework slot (0 / 0.5 / 1 each) and averaged.\n\n"
-        + wide(wide_runs if wide_runs is not None else DEFAULT_WIDE_RUNS),
+        + wide(wide_runs),
         END,
     ]
     return "\n\n".join(p for p in parts if p)

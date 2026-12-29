@@ -185,6 +185,7 @@ def test_saved_retrieval_returns_the_run_chunks_in_order(tmp_path, monkeypatch):
     monkeypatch.setattr(ev, "EVAL_SET", eset)
     run = tmp_path / "run"; run.mkdir()
     (run / "results.jsonl").write_text(json.dumps({"qid": "q01", "retrieved": ["c", "a"]}) + "\n", encoding="utf-8")
+    (run / "config.json").write_text(json.dumps({"k": 12}), encoding="utf-8")
     r = ev.SavedRetrieval(run)
     assert [c["chunk_id"] for c in r.retrieve("Q one")] == ["c", "a"]
     with pytest.raises(KeyError):
@@ -276,3 +277,19 @@ def test_slot_judge_recorded_only_for_sets_with_key_slots(tmp_path, monkeypatch)
     wide.write_text(json.dumps({"qid": "w01", "key_slots": [{"slot": "a", "key": "b"}]}) + "\n", encoding="utf-8")
     assert "slot_judge" not in ev.run_config("phase5", eval_set=final)        # queued Final runs unchanged
     assert len(ev.run_config("phase6", eval_set=wide)["slot_judge"]) == 10
+
+
+def test_mixed_chunk_budgets_are_refused(tmp_path, monkeypatch):
+    import eval as ev
+    monkeypatch.setattr(ev, "RUNS_DIR", tmp_path)
+    for name, cfg in (("old", {"llm": "m", "k": 8}), ("new", {"llm": "m", "k": 12})):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        (tmp_path / name / "results.jsonl").write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit, match="chunks per question differ"):
+        ev.compare("old", "new")
+    saved = object.__new__(ev.SavedRetrieval)
+    saved.k, saved.name, saved.by_question, saved.chunks = 8, "old", {"Q": []}, {}
+    assert saved.retrieve("Q", k=8) == []
+    with pytest.raises(SystemExit, match="needs 12"):
+        saved.retrieve("Q", k=12)

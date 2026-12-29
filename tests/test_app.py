@@ -116,7 +116,7 @@ def test_ask_phase5_payload_citations_and_unverified_refs(fake_llm):
     res = r.json()
     _check_payload(res)
     sent = res["trace"]["retrieved"]                  # [n] cites the n-th chunk sent to the answer step
-    assert sent == ["fr1", "gca", "aa1"]                # round-robin merge: sub 1, sub 2, sub 1
+    assert sent == ["fr1", "aa1", "gca"]                # the original question's hits, then sub-question 2's
     by_id = {x["chunk_id"]: x for x in res["citations"]}
     assert all(sent[x["n"] - 1] == x["chunk_id"] for x in res["citations"])
     assert by_id["fr1"]["label"] == "Final / FR / Ch 13-U2 / para 5.5"

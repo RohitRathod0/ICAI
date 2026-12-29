@@ -2,7 +2,7 @@
 
 Example: "related-party transactions under AS 18, Ind AS 24, section 188 of the Companies Act,
 SA 550, CARO and GST valuation". Such a question needs more documents than the 4-sub-question,
-k = 8 path can carry, so it gets its own path (agent.run(..., routed=True) when the router says
+k = 12 path can carry, so it gets its own path (agent.run(..., routed=True) when the router says
 "wide"):
 
   1. Breadth retrieval: for each concept, the reference nodes it names (refs.py inverted index:
