@@ -123,7 +123,7 @@ def map_doc(question: str, doc: dict) -> dict:
     cited = sorted({int(n) for n in re.findall(r"\[(\d{1,2})\]", text) if 1 <= int(n) <= len(doc["chunks"])})
     return {"doc_id": doc["doc_id"], "extract": text if relevant else "", "relevant": relevant, "cited": cited,
             "tokens": resp.get("prompt_tokens", 0) + resp.get("completion_tokens", 0),
-            "truncated": resp.get("finish_reason") == "length"}
+            "truncated": resp.get("finish_reason") == "length" or bool(resp.get("truncated"))}
 
 
 def map_docs(question: str, docs: list[dict], progress=None,
@@ -250,6 +250,7 @@ def run_wide(question: str, concepts: list[dict], retriever, answer: bool = True
     resp = red["resp"]
     trace.update({"maps": [{k: v for k, v in m.items() if k != "extract"} for m in maps],
                   "coverage": cov, "retried_truncated": red["retried"], "ungrounded_refs": ungrounded,
+                  "answer_truncated": bool(resp.get("truncated")),
                   "map_truncated": sum(m["truncated"] for m in maps)})
     return {"question": question, "answer": flag_ungrounded(text, ungrounded) + note, "raw_answer": raw + note,
             "citations": citations, "ungrounded_refs": ungrounded, "llm": resp,

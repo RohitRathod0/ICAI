@@ -90,20 +90,6 @@ def test_answer_cut_retried_once_at_4000(fake):
     assert r["text"] == "full" and r["retried_cut"] and r["completion_tokens"] == 5500
 
 
-def test_reduce_cut_twice_stops(fake):
-    msgs = fake(reply(stop="max_tokens"), reply(stop="max_tokens"))
-    with pytest.raises(llm.HaikuStop, match="after the retry"):
-        llm.chat(MSG, model="claude-haiku-5-5", role="reduce")
-    assert [c["max_tokens"] for c in msgs.calls] == [4000, 4000]
-
-
-def test_other_role_cut_stops_without_retry(fake):
-    msgs = fake(reply(stop="max_tokens"))
-    with pytest.raises(llm.HaikuStop):
-        llm.chat(MSG, model="claude-haiku-5-5", role="map")
-    assert len(msgs.calls) == 1
-
-
 def test_refusal_and_api_error_stop(fake):
     fake(reply(stop="refusal"))
     with pytest.raises(llm.HaikuStop, match="refused"):
@@ -365,3 +351,10 @@ def test_run_config_records_the_budget_in_use(monkeypatch):
     assert ev._base_config("baseline")["prompt_token_budget"] == {"sources": 12_000}
     monkeypatch.setattr(config, "LLM_MODEL", "openai/gpt-oss-120b")
     assert ev._base_config("baseline")["prompt_token_budget"] == 6000
+
+
+def test_cut_map_and_reduce_are_kept_not_a_stop(fake):
+    for role in ("map", "reduce"):
+        msgs = fake(reply("part", stop="max_tokens"), reply("longer", stop="max_tokens"))
+        r = llm.chat(MSG, model="claude-haiku-5-5", role=role)
+        assert len(msgs.calls) == 2 and r["truncated"] and r["text"] == "longer"

@@ -130,7 +130,7 @@ HAIKU_LEDGER = DATA_DIR / "haiku_spend.json"
 HAIKU_CALL_LOG = DATA_DIR / "haiku_calls.jsonl"
 HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 2500, "sufficiency": 1200,
                          "judge": 1000, "router": 300, "map": 600}
-HAIKU_RETRY_ROLES = ("answer", "reduce")   # a cut reply is retried once at HAIKU_RETRY_MAX_TOKENS
+HAIKU_RETRY_ROLES = ("answer", "reduce", "map")   # a cut reply is retried once at HAIKU_RETRY_MAX_TOKENS
 HAIKU_RETRY_MAX_TOKENS = 4000
 # HAIKU_ANSWER_THINKING=1: adaptive thinking for the answer role only (every other role keeps it
 # off). Haiku 5.5 has no thinking budget (budget_tokens is a 400), so max_tokens caps thinking +
@@ -140,8 +140,8 @@ HAIKU_THINKING_EFFORT = "low"
 HAIKU_THINKING_ANSWER_MAX_TOKENS = 8000
 HAIKU_THINKING_RETRY_MAX_TOKENS = 12000
 # An answer still cut after its retry is kept as truncated (trace flag answer_truncated), judged
-# as-is, and the run goes on. Any other role's cut reply still stops the run.
-HAIKU_KEEP_TRUNCATED_ROLES = ("answer",)
+# as-is, and the run goes on. Same for the wide path's extracts (map) and final answer (reduce).
+HAIKU_KEEP_TRUNCATED_ROLES = ("answer", "reduce", "map")
 # JSON roles: a cut-off or malformed reply is retried once at 2x the cap; a second failure makes
 # the caller fall back (planner: bare question; sufficiency: covered; router: non-wide; judge:
 # score missing, excluded from the means and counted). Only API errors, refusals and the spend

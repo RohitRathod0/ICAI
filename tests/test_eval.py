@@ -299,3 +299,17 @@ def test_judges_reason_before_score():
     import eval as ev
     for prompt in (ev.JUDGE_CORRECTNESS, ev.JUDGE_SLOT):
         assert 0 < prompt.index('"reason"') < prompt.index('"score"')
+
+
+def test_judges_see_the_full_answer_and_sources(monkeypatch):
+    import eval as ev
+    seen = []
+
+    def chat(messages, **kw):
+        seen.append(messages[1]["content"])
+        return {"text": '{"reason": "ok", "score": 1, "verdicts": []}'}
+    monkeypatch.setattr(ev.llm, "chat", chat)
+    ev.judge_correctness({"question": "Q" * 5000, "official_answer": "O" * 7000}, "x" * 9000 + "TOTAL")
+    assert "O" * 7000 in seen[0] and seen[0].endswith("TOTAL") and "Q" * 5000 in seen[0]
+    ev.judge_citations("The limit is two crore rupees [1].", [{"text": "s" * 5000 + "TAIL"}])
+    assert "TAIL" in seen[1]

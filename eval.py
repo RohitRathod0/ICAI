@@ -168,8 +168,8 @@ def retrieval_recall(gold_docs: list, retrieved: list[str], catalog: dict,
 def judge_correctness(item: dict, answer_text: str) -> dict:
     if item.get("key_slots"):
         return judge_slots(item, answer_text)
-    user = (f"Question:\n{item['question'][:4000]}\n\nOfficial answer:\n{item['official_answer'][:5000]}"
-            f"\n\nCandidate answer:\n{answer_text[:6000]}")
+    user = (f"Question:\n{item['question']}\n\nOfficial answer:\n{item['official_answer']}"
+            f"\n\nCandidate answer:\n{answer_text}")
     resp = llm.chat([{"role": "system", "content": JUDGE_CORRECTNESS}, {"role": "user", "content": user}],
                     model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=1000,
                     role="judge")
@@ -273,7 +273,7 @@ def judge_citations(raw_answer: str, sources: list[dict]) -> dict:
     if not claims:
         return {"pairs": 0, "supported": 0, "precision": None}
     used = sorted({n for _, ns in claims for n in ns})
-    src_txt = "\n\n".join(f"Source [{n}]:\n{sources[n - 1]['text'][:3500]}" for n in used)
+    src_txt = "\n\n".join(f"Source [{n}]:\n{sources[n - 1]['text']}" for n in used)
     claim_txt = "\n".join(f"Claim {i}: {t}  (cites: {', '.join(map(str, ns))})"
                           for i, (t, ns) in enumerate(claims, 1))
     resp = llm.chat([{"role": "system", "content": JUDGE_CITATIONS},
@@ -399,6 +399,7 @@ def _base_config(system: str) -> dict:
             "prompt_token_budget": ({"sources": config.HAIKU_SOURCE_TOKEN_BUDGET}
                                     if provider_of(config.LLM_MODEL) == "anthropic"
                                     else config.PROMPT_TOKEN_BUDGET),
+            "judge_text": "full",       # answers and sources used to be cut at 6000 / 3500 characters
             "judge_prompts": hashlib.sha1((JUDGE_CORRECTNESS + JUDGE_CITATIONS).encode()).hexdigest()[:10]}
     if system in ("agent", "phase5", "phase6"):
         import agent
