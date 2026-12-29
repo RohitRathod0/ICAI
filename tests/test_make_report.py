@@ -108,3 +108,29 @@ def test_final_set_paired_correctness_router_and_note(tmp_path, monkeypatch):
     runs = {s: mr.Run(s, None, None) for s in mr.SYSTEMS}
     text = mr.build(runs, router_run="rp", final_runs={"baseline": "bf", "phase5": "pf"})
     assert "ROUTER TABLE" in text and "97 of the 105 sums" in text and "### Wide questions, held out (3)" in text
+
+
+def test_map_loss_cut_answers_and_takeaways(tmp_path, monkeypatch):
+    runs_dir = tmp_path / "runs"
+    monkeypatch.setattr(mr, "RUNS_DIR", runs_dir)
+    (runs_dir / "p6").mkdir(parents=True)
+    row = {"qid": "w01", "gold_docs": ["a", ["b", "c"], "d"],
+           "correctness_slots": [{"score": 0}, {"score": 1}, {"score": 0.5}],
+           "trace": {"maps": [{"doc_id": "a", "relevant": False}, {"doc_id": "b", "relevant": False},
+                              {"doc_id": "c", "relevant": True}, {"doc_id": "d", "relevant": True}]}}
+    (runs_dir / "p6" / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    text = mr.map_loss(["p6", None])
+    assert "all 3 wide slots" in text and "for 1. Those slots score 0.00" in text and "other 2 score 0.75" in text
+
+    assert mr.cut_answers("base", {"truncation_retries": "2"}) == 2             # no log: the saved count
+    (tmp_path / "base.log").write_text("[llm] haiku answer cut at 2500: retrying once at 4000\n" * 3, encoding="utf-8")
+    assert mr.cut_answers("base", {"truncation_retries": "0"}) == 3
+
+    _write_run(runs_dir, "base", 50, lambda i: 1.0, correctness=0.5)
+    _write_run(runs_dir, "p5", 50, lambda i: 1.0, correctness=1.0)
+    _write_run(runs_dir, "bf", 11, lambda i: 1.0, correctness=1.0)
+    _write_run(runs_dir, "pf", 11, lambda i: 1.0, correctness=0.5)
+    runs = {"baseline": mr.Run("baseline", "base", None), "phase5": mr.Run("phase5", "p5", None)}
+    out = mr.takeaways(runs, {"baseline": "bf", "phase5": "pf"})
+    assert "+0.50 on the 50" in out and "-0.50 on the 11" in out and "better on 50, worse on 11" in out
+    assert mr.takeaways(runs, {}) == mr.PENDING

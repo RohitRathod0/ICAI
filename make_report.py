@@ -281,8 +281,55 @@ def usd_per_q(rows: list[dict]) -> str:
     return f"{mean(vals):.4f}" if vals else "n/a"
 
 
+def cut_answers(name: str, overall: dict) -> int:
+    """Answers cut at the output limit and asked again. Rows saved before the Haiku retry was recorded
+    in them say 0, so the run's log (data/eval/<run>.log) is counted too."""
+    log = RUNS_DIR.parent / f"{name}.log"
+    logged = log.read_text(encoding="utf-8", errors="replace").count("haiku answer cut at") if log.exists() else 0
+    return max(logged, int(float(overall.get("truncation_retries") or 0)))
+
+
+def map_loss(set_runs: list[str | None]) -> str:
+    """Where the wide path loses content: gold slots whose documents were all marked NOT RELEVANT by the map step."""
+    kept, lost = [], []
+    for run in set_runs:
+        for r in load_rows(run):
+            maps = {m["doc_id"]: m["relevant"] for m in (r.get("trace") or {}).get("maps") or []}
+            for gold, slot in zip(r.get("gold_docs") or [], r.get("correctness_slots") or []):
+                docs = gold if isinstance(gold, list) else [gold]
+                if maps and slot.get("score") is not None:
+                    (kept if any(maps.get(d) for d in docs) else lost).append(slot["score"])
+    if not lost or not kept:
+        return ""
+    return (f"Over all {len(kept) + len(lost)} wide slots, the Phase 6 map step marked the right chapter \"NOT RELEVANT\" for "
+            f"{len(lost)}. Those slots score {num(mean(lost))} on average, the other {len(kept)} score {num(mean(kept))}. So the wide "
+            "path finds the chapters but drops part of them before the answer is written. The likely cause is the map prompt: it "
+            "shows one document with the whole multi-framework question. This is not fixed yet.")
+
+
+def takeaways(runs: dict[str, Run], final_runs: dict[str, str]) -> str:
+    """Correctness of Phase 5 vs the baseline over Inter and Final together, with the limits of the numbers."""
+    def diffs(a_rows, b_rows):
+        a = {r["qid"]: r["correctness"] for r in a_rows if r.get("correctness") is not None}
+        return [r["correctness"] - a[r["qid"]] for r in b_rows if r["qid"] in a and r.get("correctness") is not None]
+
+    inter = diffs(runs["baseline"].rows, runs["phase5"].rows)
+    final = diffs(load_rows(final_runs.get("baseline")), load_rows(final_runs.get("phase5")))
+    if len(inter) < N_QUESTIONS or len(final) < FINAL_N:
+        return PENDING
+    both = inter + final
+    return "\n".join([
+        f"- **Correctness, Phase 5 minus baseline:** {mean(inter):+.2f} on the {len(inter)} Inter questions, {mean(final):+.2f} on the "
+        f"{len(final)} Final questions, {mean(both):+.2f} on all {len(both)} (better on {sum(d > 0 for d in both)}, worse on "
+        f"{sum(d < 0 for d in both)}). That is too small a gap, on too few questions, to call a real difference.",
+        "- Each system ran once. The answers vary from run to run, and one question can move an Inter type average by up to 0.17.",
+        "- One small model (Claude Haiku 5.5) writes, plans and judges, so it grades its own answers. On 24 earlier answers its "
+        "judge gave the same score as a gpt-oss judge on 19, and was within half a point on all 24.",
+    ])
+
+
 def costs(runs: dict[str, Run]) -> str:
-    header = ["Run", "Seconds per question", "Tokens per question", "Truncation retries",
+    header = ["Run", "Seconds per question", "Tokens per question", "Answers cut and retried",
               "Planner fallback rate", "Sufficiency checks per question", "USD per question (with judging)"]
     rows = []
     seen = set()
@@ -292,8 +339,10 @@ def costs(runs: dict[str, Run]) -> str:
                 continue
             seen.add(name)
             o = m.get(("all", "overall"), {})
+            if s == "phase4" and not runs[s].answered:      # copied from the Phase 5 run: no cost of its own
+                continue
             rows.append([f"`{name}`", num(o.get("seconds_per_q"), 0), num(o.get("tokens_per_q"), 0),
-                         num(o.get("truncation_retries"), 0), num(o.get("plan_fallback_rate")),
+                         str(cut_answers(name, o)), num(o.get("plan_fallback_rate")),
                          num(o.get("checks_per_q")), usd_per_q(load_rows(name))])
     return table(header, rows) if rows else PENDING
 
@@ -377,6 +426,7 @@ def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None, heldout
         "answer; citation precision is the share of (claim, cited source) pairs the judge finds "
         "supported. Phase 4 is derived from Phase 5's pre-loop retrieval (same plan), so it has "
         "recall only.",
+        "### How to read this\n\n" + takeaways(runs, final_runs),
         "### All 50 questions, per type\n\n" + per_type(runs, "all", k),
         "### Excluding the 3 Act-mismatch questions\n\n" + per_type(runs, "excl_act_mismatch", k),
         "### By number of gold documents\n\n" + buckets(runs, k),
@@ -390,6 +440,7 @@ def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None, heldout
         + wide(wide_runs),
         "### Wide questions, held out (3)\n\nWritten after the router prompt was fixed and not used for tuning. "
         "Their keys were not reviewed by a person.\n\n" + wide(heldout_runs, WIDE_HELDOUT_N),
+        map_loss([wide_runs.get("phase6"), heldout_runs.get("phase6")]),
         f"### CA Final ({FINAL_N} questions, k = {final_k})\n\n"
         + small_set(final_runs, FINAL_N, ("final-single", "final-composed")),
         "### Router\n\nRoute chosen vs question type, over every eval question (Inter, Final, wide, held out). Only the wide "

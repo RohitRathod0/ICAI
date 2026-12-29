@@ -188,7 +188,7 @@ def reduce(question: str, docs: list[dict], maps: list[dict]) -> dict:
             resp[key] = resp.get(key, 0) + first.get(key, 0)
         retried = True
     return {"raw": normalize_citation_marks(resp.get("text") or ""), "sources": sources, "resp": resp,
-            "retried": retried}
+            "retried": retried or bool(resp.get("retried_cut"))}
 
 
 # ---------------------------------------------------------------- coverage

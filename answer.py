@@ -171,7 +171,8 @@ def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL, r
     return {"answer": answer, "raw_answer": raw, "citations": citations, "llm": resp,
             "ungrounded_refs": ungrounded, "answer_step": step,
             "llm_seconds": resp["seconds"], "sources_sent": [c["chunk_id"] for c in chunks],
-            "retried_truncated": retried, "answer_truncated": bool(resp.get("truncated"))}
+            "retried_truncated": retried or bool(resp.get("retried_cut")),
+            "answer_truncated": bool(resp.get("truncated"))}
 
 
 # ---------------------------------------------------------------------------- Phase 6 grounding
