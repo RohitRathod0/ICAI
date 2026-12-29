@@ -52,6 +52,20 @@ Subject catalog:
 Return JSON: {{"sub_questions": [{{"query": "...", "level": ..., "subjects": [...], "framework": ...}}]}}"""
 
 
+# The planner's reply shape, enforced by Haiku's structured outputs (llm.chat json_schema; other
+# providers ignore it). Every key is required, so "unsure" is null / [] as the prompt says.
+PLAN_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["sub_questions"],
+    "properties": {"sub_questions": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["query", "level", "subjects", "framework"],
+        "properties": {
+            "query": {"type": "string"},
+            "level": {"anyOf": [{"type": "string", "enum": list(LEVELS)}, {"type": "null"}]},
+            "subjects": {"type": "array", "items": {"type": "string"}},
+            "framework": {"anyOf": [{"type": "string", "enum": ["AS", "Ind AS"]}, {"type": "null"}]}}}}}}
+
+
 ROUTES = ("narrow", "compositional", "chain", "wide")
 
 # The router is its own call, before planning: it returns only the route (and, for "wide", the
@@ -95,7 +109,7 @@ def plan(question: str, catalog: dict[str, set[str]]) -> tuple[list[dict], dict]
     cat_txt = "\n".join(f"- {lvl}: " + "; ".join(sorted(subs)) for lvl, subs in sorted(catalog.items()))
     resp = llm.chat([{"role": "system", "content": PLANNER.format(max_subq=MAX_SUBQ, catalog=cat_txt)},
                      {"role": "user", "content": question}], model=config.PLANNER_MODEL,
-                    json_mode=True, max_tokens=3000, role="plan")
+                    json_mode=True, max_tokens=3000, role="plan", json_schema=PLAN_SCHEMA)
     try:
         raw = json.loads(resp["text"])
     except json.JSONDecodeError:

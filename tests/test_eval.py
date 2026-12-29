@@ -293,3 +293,9 @@ def test_mixed_chunk_budgets_are_refused(tmp_path, monkeypatch):
     assert saved.retrieve("Q", k=8) == []
     with pytest.raises(SystemExit, match="needs 12"):
         saved.retrieve("Q", k=12)
+
+
+def test_judges_reason_before_score():
+    import eval as ev
+    for prompt in (ev.JUDGE_CORRECTNESS, ev.JUDGE_SLOT):
+        assert 0 < prompt.index('"reason"') < prompt.index('"score"')

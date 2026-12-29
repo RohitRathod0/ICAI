@@ -214,6 +214,30 @@ def test_answer_prompt_v2(monkeypatch):
     assert "never refuse" not in v1 and v2.startswith(v1)
 
 
+def test_answer_prompt_v3(monkeypatch):
+    import importlib
+    import answer
+    monkeypatch.setattr(config, "ANSWER_PROMPT", "v3")
+    v3 = importlib.reload(answer).SYSTEM
+    monkeypatch.setattr(config, "ANSWER_PROMPT", "v1")
+    importlib.reload(answer)
+    assert "must come from the sources" in v3 and "ALWAYS be completed in full" in v3
+    assert "Assumption:" in v3 and "missing rule" in v3
+    assert "cannot be answered" not in v3 and "Use only the sources" not in v3     # the old conflict
+
+
+def test_plan_schema_sent_on_both_tries_and_only_for_plan(fake):
+    import agent
+    msgs = fake(reply("{bad"), reply('{"sub_questions": []}'), reply("ok"))
+    r = llm.chat(MSG, model="claude-haiku-5-5", json_mode=True, role="plan", json_schema=agent.PLAN_SCHEMA)
+    assert not r["json_failed"] and len(msgs.calls) == 2
+    for kw in msgs.calls:
+        assert kw["output_config"]["format"] == {"type": "json_schema", "schema": agent.PLAN_SCHEMA}
+        assert kw["thinking"] == {"type": "disabled"}
+    llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    assert "format" not in msgs.calls[2]["output_config"]
+
+
 def test_answer_cut_after_retry_kept_as_truncated(fake):
     msgs = fake(reply("part", stop="max_tokens"), reply("longer part", stop="max_tokens"))
     r = llm.chat(MSG, model="claude-haiku-5-5", role="answer")

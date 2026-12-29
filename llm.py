@@ -321,7 +321,7 @@ def _haiku_client():
 
 
 def _haiku_once(system: str, msgs: list[dict], max_tokens: int, effort: str, role: str,
-                est_tokens: int, thinking: bool = False):
+                est_tokens: int, thinking: bool = False, json_schema: dict | None = None):
     worst = est_tokens * config.HAIKU_PRICE_IN + max_tokens * config.HAIKU_PRICE_OUT
     spent = haiku_spent()
     if spent + worst >= config.HAIKU_SPEND_CAP_USD:
@@ -329,6 +329,8 @@ def _haiku_once(system: str, msgs: list[dict], max_tokens: int, effort: str, rol
                         f"${spent + worst:.4f} >= ${config.HAIKU_SPEND_CAP_USD:.2f}")
     kwargs = {"model": config.HAIKU_MODEL, "max_tokens": max_tokens, "messages": msgs,
               "thinking": {"type": "adaptive" if thinking else "disabled"}, "output_config": {"effort": effort}}
+    if json_schema:
+        kwargs["output_config"]["format"] = {"type": "json_schema", "schema": json_schema}
     if system:
         kwargs["system"] = system
     try:
@@ -349,7 +351,8 @@ def _haiku_once(system: str, msgs: list[dict], max_tokens: int, effort: str, rol
     return resp
 
 
-def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, role: str | None) -> dict:
+def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, role: str | None,
+                json_schema: dict | None = None) -> dict:
     if model != config.HAIKU_MODEL:
         raise HaikuStop(f"Refusing Claude model {model}: only {config.HAIKU_MODEL} is allowed")
     if role not in config.HAIKU_ROLE_MAX_TOKENS:
@@ -367,14 +370,14 @@ def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, 
     max_tokens = config.HAIKU_THINKING_ANSWER_MAX_TOKENS if thinking else config.HAIKU_ROLE_MAX_TOKENS[role]
     retry_tokens = config.HAIKU_THINKING_RETRY_MAX_TOKENS if thinking else config.HAIKU_RETRY_MAX_TOKENS
     t0 = time.time()
-    resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking)
+    resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking, json_schema)
     _haiku_refusal_check(resp, role)
     prompt, completion, retried = resp.usage.input_tokens, resp.usage.output_tokens, False
 
     def again(cap):
         nonlocal resp, prompt, completion, max_tokens, retried
         max_tokens, retried = cap, True
-        resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking)
+        resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking, json_schema)
         _haiku_refusal_check(resp, role)
         prompt += resp.usage.input_tokens
         completion += resp.usage.output_tokens
@@ -435,15 +438,17 @@ def _json_ok(resp) -> bool:
 # ---------------------------------------------------------------------------- chat
 def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = False,
          reasoning_effort: str = config.REASONING_EFFORT, max_tokens: int = 4096, retries: int = 6,
-         token_floor: bool = True, role: str | None = None) -> dict:
+         token_floor: bool = True, role: str | None = None,
+         json_schema: dict | None = None) -> dict:
     """Return {"text", "prompt_tokens", "completion_tokens", "seconds", "model", "provider",
     "finish_reason", "max_tokens"}. token_floor=False skips the NVIDIA output floor, for small
     fixed-size replies (the router) whose caller handles a cut reply. role names the call
     (answer, reduce, plan, sufficiency, judge, router, map): Haiku takes its max_tokens from it;
+    other providers ignore it. json_schema: Haiku must reply in this shape (structured outputs);
     other providers ignore it."""
     provider = provider_of(model)
     if provider == "anthropic":
-        return _chat_haiku(messages, model, json_mode, reasoning_effort, role)
+        return _chat_haiku(messages, model, json_mode, reasoning_effort, role, json_schema)
     if provider == "groq":
         max_tokens = fit_max_tokens(messages, max_tokens, model)
     if provider == "nvidia" and token_floor:

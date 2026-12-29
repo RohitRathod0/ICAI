@@ -62,16 +62,20 @@ def load_items(path: Path) -> list[dict]:
     with Path(path).open(encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
+# Reason first, then score: asked for the score first, the judge committed to a number and then
+# contradicted it in its own reason (q03, q26).
 JUDGE_CORRECTNESS = """You grade answers to ICAI CA exam questions against the official answer.
 Score 1 if the candidate reaches the same conclusion and covers the key points / final figures of the official answer.
 Score 0.5 if it is partly right: correct approach or conclusion but missing key points, or a numerical answer with the right method but a wrong final figure.
 Score 0 if it is wrong, mostly missing, or says it cannot answer.
-Ignore citation tags and formatting. Return JSON: {"score": 0 | 0.5 | 1, "reason": "<one sentence>"}"""
+Ignore citation tags and formatting. First write the reason: compare the candidate with the official answer point by point and figure by figure, naming what matches and what is missing or wrong. Then give the score that follows from that reason.
+Return JSON with the keys in this order: {"reason": "<one to three sentences>", "score": 0 | 0.5 | 1}"""
 
 JUDGE_SLOT = """You grade ONE part of an answer to a CA exam question that spans several frameworks (standards, laws, auditing standards).
 You get the question, the name of one framework part, the official key for that part only, and the full candidate answer.
 Score 1 if the candidate covers the key points of this part correctly. Score 0.5 if it covers this part only partly or with a material error. Score 0 if it leaves this part out, gets it wrong, or says it cannot answer.
-Judge only this part: ignore whether the other parts are covered. Ignore citation tags and formatting. Return JSON: {"score": 0 | 0.5 | 1, "reason": "<one sentence>"}"""
+Judge only this part: ignore whether the other parts are covered. Ignore citation tags and formatting. First write the reason: compare the candidate with the official key for this part point by point and figure by figure, naming what matches and what is missing or wrong. Then give the score that follows from that reason.
+Return JSON with the keys in this order: {"reason": "<one to three sentences>", "score": 0 | 0.5 | 1}"""
 
 JUDGE_CITATIONS = """You check citations in an answer to an exam question. For each numbered claim, decide whether the cited source text supports the claim: the claim follows from the source, possibly together with other cited sources for that same claim.
 A claim that applies a definition, rule, classification or example from the source to the specific facts of the question IS supported when the source's rule covers the case (e.g. the source lists "salary paid to office staff" as an administrative overhead, and the claim says the general manager's salary is an administration cost). Mark a claim unsupported only when the source does not contain the rule or fact the claim relies on, or contradicts it. Ignore formatting (table rows, bullets) and arithmetic done on figures taken from the question.
@@ -425,7 +429,11 @@ def _base_config(system: str) -> dict:
             cfg["haiku"]["answer_thinking"] = {"type": "adaptive", "effort": config.HAIKU_THINKING_EFFORT,
                                                "max_tokens": config.HAIKU_THINKING_ANSWER_MAX_TOKENS,
                                                "retry_max_tokens": config.HAIKU_THINKING_RETRY_MAX_TOKENS}
-    if config.ANSWER_PROMPT != "v1":                  # only v2 runs get this key
+        if system in ("agent", "phase5", "phase6") and provider_of(config.PLANNER_MODEL) == "anthropic":
+            import agent
+            cfg["haiku"]["plan_schema"] = hashlib.sha1(
+                json.dumps(agent.PLAN_SCHEMA, sort_keys=True).encode()).hexdigest()[:10]
+    if config.ANSWER_PROMPT != "v1":                  # v1 runs do not have this key
         import answer
         cfg["answer_prompt"] = {"version": config.ANSWER_PROMPT,
                                 "hash": hashlib.sha1(answer.SYSTEM.encode()).hexdigest()[:10]}

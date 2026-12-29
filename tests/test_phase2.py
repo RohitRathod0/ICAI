@@ -54,6 +54,17 @@ def test_normalize_citation_marks():
         "Variable[3] | Fixed[2] and [1][4]."
 
 
+def test_normalize_source_word_marks():
+    from answer import normalize_citation_marks as norm
+    assert norm("a [Source 12]. b [source 3]") == "a [12]. b [3]"
+    assert norm("[Sources 1, 2] [Source 1, Source 2] [Source 1 and Source 4]") == "[1][2] [1][2] [1][4]"
+    assert norm("[Source 5 & question]") == "[5]"
+    assert norm("[Source 5, para 10]") == "[5]"                     # a paragraph is not a source
+    assert norm("[Source 1 shows the account credited.]") == "[1] (shows the account credited.)"
+    for same in ("[Source: question data]", "[not in sources]", "[7 approach]", "[3]"):
+        assert norm(same) == same
+
+
 def test_prompt_budget_drops_lowest_ranked_sources():
     from answer import build_user_prompt
     chunks = [{"chunk_id": f"c{i}", "doc_type": "study_material", "level": "CA Inter",

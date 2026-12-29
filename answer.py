@@ -29,11 +29,21 @@ Rules:
 SYSTEM_V2_RULES = """
 - Work out every computation and journal entry in full; never refuse to compute.
 - Cite only facts/rules taken from the sources; don't cite your own calculations or method statements."""
+# v3 separates RULES (sources only; the only thing that may be "not in the material") from
+# ARITHMETIC (always done). v1/v2 mixed the two, and Haiku declined to compute.
+SYSTEM_V3 = """You answer questions for ICAI CA Intermediate and CA Final students from the numbered sources provided.
+
+Rules:
+- Legal and accounting rules, rates, thresholds and limits must come from the sources, never from memory. If a rule, rate or threshold the question needs is not in the sources, name that missing rule in one sentence and answer everything else.
+- Arithmetic on the question's own figures must ALWAYS be completed in full, step by step, down to the final figures and any journal entries asked for. The sources do not need to contain the same example or the question's figures. If a fact is open or a treatment has more than one reading, state your assumption explicitly ("Assumption: ...") and finish the computation on it.
+- Every sentence that states a rule or fact taken from the sources ends with the source number(s) it comes from, written exactly like [2] or [1][4]. Cite the source of every rate, threshold or limit you use. Never cite a source that does not support the sentence, and do not cite your own calculations, assumptions or method statements.
+- AS (CA Inter, Accounting Standards) and Ind AS (CA Final) are different frameworks. Do not mix them unless the question asks for a comparison; if you compare, label which framework each point belongs to.
+- Be concise and exam-oriented."""
+SYSTEMS = {"v1": SYSTEM, "v2": SYSTEM + SYSTEM_V2_RULES, "v3": SYSTEM_V3}
+if config.ANSWER_PROMPT not in SYSTEMS:
+    raise RuntimeError(f"ANSWER_PROMPT must be one of {sorted(SYSTEMS)}, not {config.ANSWER_PROMPT!r}")
 SYSTEM_V1 = SYSTEM
-if config.ANSWER_PROMPT == "v2":
-    SYSTEM = SYSTEM + SYSTEM_V2_RULES
-elif config.ANSWER_PROMPT != "v1":
-    raise RuntimeError(f"ANSWER_PROMPT must be v1 or v2, not {config.ANSWER_PROMPT!r}")
+SYSTEM = SYSTEMS[config.ANSWER_PROMPT]
 
 
 def citation_tag(c: dict) -> str:
@@ -192,9 +202,21 @@ def flag_ungrounded(answer_text: str, labels: list[str]) -> str:
     return answer_text + "".join(f"\n\nUnverified reference: {x}" for x in labels)
 
 
+_SOURCE_MARK = re.compile(
+    r"\[\s*sources?\s*(\d{1,2}(?![\d.(])(?:\s*(?:,|;|&|and)\s*(?:sources?\s*)?\d{1,2}(?![\d.(]))*)([^\[\]]*)\]", re.I)
+
+
 def normalize_citation_marks(text: str) -> str:
-    """gpt-oss sometimes writes 【2】 or 【2†L5】 (often inside tables): rewrite as [2]."""
+    """Rewrite other citation styles as [2]: gpt-oss's 【2】 / 【2†L5】 (often inside tables) and
+    Haiku's [Source 2], [Sources 1, 2], [Source 1, Source 2], [Source 5 & question]. Only the
+    leading source numbers count: a paragraph number later in the bracket is not a source."""
     text = re.sub(r"【\s*(\d{1,2})(?:\s*†[^】]*)?\s*】", r"[\1]", text)
+    def source_mark(m):
+        tail = m.group(2).strip()                # "[Source 1 shows X]": keep a real remark as text
+        return "".join(f"[{n}]" for n in re.findall(r"\d+", m.group(1))) + \
+            (f" ({tail})" if len(tail.split()) > 3 else "")
+
+    text = _SOURCE_MARK.sub(source_mark, text)
     return re.sub(r"\[(\d{1,2})(?:\s*,\s*(\d{1,2}))+\]",                 # [1, 3] -> [1][3]
                   lambda m: "".join(f"[{n}]" for n in re.findall(r"\d{1,2}", m.group(0))), text)
 
