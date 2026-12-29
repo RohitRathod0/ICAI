@@ -199,7 +199,7 @@ def test_thinking_off_by_default(fake):
 
 
 def test_raised_caps():
-    assert config.HAIKU_ROLE_MAX_TOKENS["plan"] == 1500 and config.HAIKU_ROLE_MAX_TOKENS["judge"] == 1000
+    assert config.HAIKU_ROLE_MAX_TOKENS["plan"] == 2500 and config.HAIKU_ROLE_MAX_TOKENS["judge"] == 1000
     assert config.HAIKU_ROLE_MAX_TOKENS["sufficiency"] == 1200
 
 

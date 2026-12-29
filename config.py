@@ -125,7 +125,7 @@ HAIKU_PROMPT_EST_FACTOR = 1.3        # cl100k count x this = Haiku token estimat
 HAIKU_SPEND_CAP_USD = float(os.environ.get("HAIKU_SPEND_CAP_USD", "2.0"))
 HAIKU_LEDGER = DATA_DIR / "haiku_spend.json"
 HAIKU_CALL_LOG = DATA_DIR / "haiku_calls.jsonl"
-HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 1500, "sufficiency": 1200,
+HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 2500, "sufficiency": 1200,
                          "judge": 1000, "router": 300, "map": 600}
 HAIKU_RETRY_ROLES = ("answer", "reduce")   # a cut reply is retried once at HAIKU_RETRY_MAX_TOKENS
 HAIKU_RETRY_MAX_TOKENS = 4000
