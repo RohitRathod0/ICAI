@@ -104,7 +104,7 @@ def run_question(question: str, retriever, system: str, progress=None, router: b
         rtrace: dict = {}
         chunks = retriever.retrieve(question, None, config.FINAL_K, rtrace)
         emit({"stage": "answering", "n_sources": len(chunks)})
-        out = answer_mod.generate(question, chunks)
+        out = answer_mod.generate(question, chunks, retriever=retriever)
         out["trace"] = {"retrieval": rtrace, "retrieved": [c["chunk_id"] for c in chunks],
                         "sources_dropped": len(chunks) - len(out["sources_sent"]),
                         "retried_truncated": out["retried_truncated"], "ungrounded_refs": out["ungrounded_refs"]}

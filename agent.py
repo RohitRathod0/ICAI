@@ -355,14 +355,15 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace,
                 "tokens": route_tokens + plan_tokens + loop_tokens, "seconds": round(time.time() - t0, 2)}
     emit({"stage": "answering", "n_sources": len(chunks)})
-    out = generate(question, chunks)
+    out = generate(question, chunks, retriever=retriever, checklist=[s["query"] for s in subs])
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
         "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
                   "retried_truncated": out["retried_truncated"],
                   "answer_truncated": out.get("answer_truncated", False),
-                  "ungrounded_refs": out["ungrounded_refs"]},
+                  "ungrounded_refs": out["ungrounded_refs"],
+                  **({"answer_step": out["answer_step"]} if out.get("answer_step") else {})},
         "tokens": route_tokens + plan_tokens + loop_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })

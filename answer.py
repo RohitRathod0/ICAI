@@ -15,8 +15,11 @@ import json
 import re
 import time
 
+import calc
 import config
 import llm
+from templates import find as find_templates
+from templates import format_templates
 
 SYSTEM = """You answer questions for ICAI CA Intermediate and CA Final students using ONLY the numbered sources provided.
 
@@ -39,7 +42,19 @@ Rules:
 - Every sentence that states a rule or fact taken from the sources ends with the source number(s) it comes from, written exactly like [2] or [1][4]. Cite the source of every rate, threshold or limit you use. Never cite a source that does not support the sentence, and do not cite your own calculations, assumptions or method statements.
 - AS (CA Inter, Accounting Standards) and Ind AS (CA Final) are different frameworks. Do not mix them unless the question asks for a comparison; if you compare, label which framework each point belongs to.
 - Be concise and exam-oriented."""
-SYSTEMS = {"v1": SYSTEM, "v2": SYSTEM + SYSTEM_V2_RULES, "v3": SYSTEM_V3}
+# v4 = v3 + a calculator (calc.py works out the CALC blocks) + method templates (templates.py) +
+# one section per checklist item (Phase 5 passes its sub-questions).
+SYSTEM_V4 = SYSTEM_V3.replace("\n- Be concise and exam-oriented.", """
+- Never do arithmetic yourself. Write EVERY computation as named steps in a CALC block, one step per line, and a calculator fills in the results:
+<CALC>
+net_assets = 5,40,000 + 60,000 - 30,000   # Net assets acquired [2]
+nci = net_assets * 20%   # Non-controlling interest
+</CALC>
+  A step may use only numbers, the names of earlier steps, + - * / %, parentheses and round(x, decimals): no words, units, conditions or functions. Do not write the result of a step. Everywhere else (sentences, tables, journal entries, totals) put a computed figure as {{name}}, e.g. "NCI is {{nci}}", never as a number you worked out. You do not see the results, so where the sign decides the wording write both, e.g. "Goodwill / (capital reserve)". Every balancing figure and final total is a step too, never the words "balancing figure". Put the CALC blocks before the tables that use them, never inside a table.
+- METHOD TEMPLATES, if given, are solved examples from the study material. Pick the one that fits the question and follow its method, order of steps and presentation. Never use their figures or names, and never cite them: they have no source number.
+- If a CHECKLIST is given, write one section per item, in its order, headed with the item's number and a short title. Then add anything the question asks that the checklist leaves out. Do not mention the templates, the checklist or the calculator in the answer.
+- Be concise and exam-oriented.""")
+SYSTEMS = {"v1": SYSTEM, "v2": SYSTEM + SYSTEM_V2_RULES, "v3": SYSTEM_V3, "v4": SYSTEM_V4}
 if config.ANSWER_PROMPT not in SYSTEMS:
     raise RuntimeError(f"ANSWER_PROMPT must be one of {sorted(SYSTEMS)}, not {config.ANSWER_PROMPT!r}")
 SYSTEM_V1 = SYSTEM
@@ -92,25 +107,42 @@ def _n_tokens(text: str) -> int:
 
 
 def build_user_prompt(question: str, chunks: list[dict], budget: int | None = None,
-                      model: str = config.LLM_MODEL) -> tuple[str, list[dict]]:
+                      model: str = config.LLM_MODEL, extra: str = "") -> tuple[str, list[dict]]:
     """Drop the lowest-ranked chunks until the prompt fits (keeps >= 1). For Haiku the sources may
     take HAIKU_SOURCE_TOKEN_BUDGET; for the others system + user must fit PROMPT_TOKEN_BUDGET, or
-    `budget` if given."""
+    `budget` if given. extra (templates, checklist) goes between the sources and the question."""
     chunks = list(chunks)
+    tail = f"\n\n===\n\n{extra}" if extra else ""
     if budget is None and llm.provider_of(model) == "anthropic":
         while len(chunks) > 1 and _n_tokens(format_sources(chunks)) > config.HAIKU_SOURCE_TOKEN_BUDGET:
             chunks.pop()
-        return f"Sources:\n\n{format_sources(chunks)}\n\n===\n\nQuestion: {question}", chunks
+        return f"Sources:\n\n{format_sources(chunks)}{tail}\n\n===\n\nQuestion: {question}", chunks
     budget = budget or config.PROMPT_TOKEN_BUDGET
     while True:
-        user = f"Sources:\n\n{format_sources(chunks)}\n\n===\n\nQuestion: {question}"
+        user = f"Sources:\n\n{format_sources(chunks)}{tail}\n\n===\n\nQuestion: {question}"
         if len(chunks) <= 1 or _n_tokens(SYSTEM) + _n_tokens(user) <= budget:
             return user, chunks
         chunks.pop()
 
 
-def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -> dict:
-    user, sent = build_user_prompt(question, chunks, model=model)
+def _extra_prompt(units: list[list[dict]], checklist: list[str]) -> str:
+    parts = []
+    if units:
+        parts.append("METHOD TEMPLATES (for the method only; not sources, never cite):\n\n" + format_templates(units))
+    if checklist:
+        parts.append("CHECKLIST (one section per item):\n" + "\n".join(f"{i}. {q}" for i, q in enumerate(checklist, 1)))
+    return "\n\n===\n\n".join(parts)
+
+
+def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL, retriever=None,
+             checklist: list[str] | None = None) -> dict:
+    """retriever (to look up method templates) and checklist (Phase 5's sub-questions) are used by
+    the v4 prompt only."""
+    v4 = config.ANSWER_PROMPT == "v4"
+    units = find_templates(question, retriever, chunks) if v4 and retriever is not None else []
+    checklist = (checklist or []) if v4 else []
+    extra = _extra_prompt(units, checklist)
+    user, sent = build_user_prompt(question, chunks, model=model, extra=extra)
     resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
                     model=model, role="answer")
     retried = False
@@ -118,7 +150,7 @@ def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -
         # Output cut (the TPM cap left too little room after a long prompt): retry once
         # with fewer sources so the answer has RETRY_OUTPUT_TOKENS of room.
         budget = config.LLM_TPM_LIMIT - config.TPM_MARGIN - config.RETRY_OUTPUT_TOKENS
-        user2, sent2 = build_user_prompt(question, sent, budget)
+        user2, sent2 = build_user_prompt(question, sent, budget, extra=extra)
         if len(sent2) < len(sent):
             first = resp
             resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user2}],
@@ -127,12 +159,17 @@ def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -
                 resp[key] += first[key]
             sent, retried = sent2, True
     chunks = sent
-    raw = normalize_citation_marks(resp["text"])
+    text, calc_stats = calc.render(resp["text"]) if v4 else (resp["text"], None)
+    raw = normalize_citation_marks(text)
     answer, citations = resolve_citations(raw, chunks)
     ungrounded = ungrounded_references(raw, chunks)
     answer = flag_ungrounded(answer, ungrounded)
+    # Listed in unverified_refs only, not appended to the answer text the judge reads.
+    ungrounded = ungrounded + assumed_rules(raw, chunks, question)
+    step = {"calc": calc_stats, "templates": [[c["chunk_id"] for c in u] for u in units],
+            "checklist": checklist, "model_text": resp["text"]} if v4 else None
     return {"answer": answer, "raw_answer": raw, "citations": citations, "llm": resp,
-            "ungrounded_refs": ungrounded,
+            "ungrounded_refs": ungrounded, "answer_step": step,
             "llm_seconds": resp["seconds"], "sources_sent": [c["chunk_id"] for c in chunks],
             "retried_truncated": retried, "answer_truncated": bool(resp.get("truncated"))}
 
@@ -198,6 +235,51 @@ def ungrounded_references(raw_answer: str, chunks: list[dict]) -> list[str]:
     return missing
 
 
+# A rule from memory passed off as an assumption: "Assumption: CA fees attract reverse charge",
+# "standard treatment: ...". Assumptions about the question's facts are fine and are not flagged.
+_ASSUMED = re.compile(r"\bassum(?:e|ed|es|ing|ption|ptions)\b|\b(?:standard|usual|normal|customary|general|common)\s+(?:\w+\s+)?"
+                      r"(?:treatments?|practice|rules?|methods?|approach|adjustments?|order)\b", re.I)
+_RULE_WORD = re.compile(r"\b(?:rules?|treatments?|practice|taxable|exempt\w*|reverse[- ]charge|rcm|liable|set[- ]off|capitalis\w+|"
+                        r"credited to|debited to|transferred to|written off|deductib\w+|disallow\w+|"
+                        r"eligible|ineligible|adjusting event|extraordinary|nature of (?:purchase|merger)|methods?|approach|adjustments|"
+                        r"excluded from|included in the (?:cost|value)|is a supply)\b", re.I)
+_RATE_WORD = re.compile(r"\b(?:rates?|gst|cgst|sgst|igst|tds|tcs|tax|cess|surcharge|depreciation)\b", re.I)
+_ABOUT_ASSUMPTIONS = re.compile(r"\b(?:those|these|the|key|several|under|stated) assumptions\b|state (?:an|the|my) assumption", re.I)
+_PCT = re.compile(r"(\d+(?:\.\d+)?)\s*(?:%|per\s?cent)", re.I)
+_PLAIN_WORDS = set("assumption assumptions assumed assume assuming standard usual normal customary general common treatment "
+                   "treatments practice rule rules approach therefore because since where which that this these those with from "
+                   "into would should have been being each other than then they their there question sources source state "
+                   "stated given does not amount total following shown below above basis applied apply taken only also".split())
+
+
+def _word_stems(text: str) -> set[str]:
+    return {w[:6] for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _PLAIN_WORDS}
+
+
+def assumed_rules(raw_answer: str, chunks: list[dict], question: str) -> list[str]:
+    """Sentences that label a rule or rate "assumption" / "standard treatment" when no source sent
+    to the model has it. In a source = a rate that appears there (or in the question), and one
+    passage of three lines holding most of the sentence's words that are not from the question.
+    A word test, so it can miss or over-flag. Sentences citing a source are left to the citation check."""
+    passages = []
+    for c in chunks:
+        lines = [ln for ln in c["text"].splitlines() if ln.strip()]
+        passages += [_word_stems(" ".join(lines[i:i + 3])) for i in range(len(lines))]
+    rates = {float(x) for t in [question, *(c["text"] for c in chunks)] for x in _PCT.findall(t)}
+    asked, out = _word_stems(question), []
+    for s in re.split(r"\n+|(?<=[.;])\s+(?=[A-Z(*\[])", raw_answer):
+        if not _ASSUMED.search(s) or _ABOUT_ASSUMPTIONS.search(s) or re.search(r"\[\d{1,2}\]", s):
+            continue
+        new_rate = _RATE_WORD.search(s) and any(float(x) not in rates for x in _PCT.findall(s.split("=")[0]))
+        words = _word_stems(s) - asked
+        rule = _RULE_WORD.search(s) and len(words) >= 2
+        found = rule and max((len(words & p) / len(words) for p in passages), default=0) >= 0.6
+        if new_rate or (rule and not found):
+            text = re.sub(r"\s+", " ", s).strip(" -*|#•")
+            out.append("Assumed, not in the sources: " + (text if len(text) <= 160 else text[:157] + "..."))
+    return out
+
+
 def flag_ungrounded(answer_text: str, labels: list[str]) -> str:
     return answer_text + "".join(f"\n\nUnverified reference: {x}" for x in labels)
 
@@ -229,7 +311,7 @@ def answer(question: str, filters: dict | None = None, k: int = config.FINAL_K,
     t0 = time.time()
     trace: dict = {}
     chunks = retriever.retrieve(question, filters, k, trace)
-    out = generate(question, chunks)
+    out = generate(question, chunks, retriever=retriever)
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
@@ -237,7 +319,8 @@ def answer(question: str, filters: dict | None = None, k: int = config.FINAL_K,
                   "sources_dropped": len(chunks) - len(out["sources_sent"]),
                   "retried_truncated": out["retried_truncated"],
                   "answer_truncated": out.get("answer_truncated", False),
-                  "ungrounded_refs": out["ungrounded_refs"]},
+                  "ungrounded_refs": out["ungrounded_refs"],
+                  **({"answer_step": out["answer_step"]} if out.get("answer_step") else {})},
         "tokens": out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })

@@ -116,6 +116,8 @@ def make_system(name: str, k: int = config.FINAL_K, retrieval_only: bool = False
     if reuse_retrieval:
         if name != "baseline" or retrieval_only:
             raise SystemExit("--reuse-retrieval is for the baseline answers only")
+        if config.ANSWER_PROMPT == "v4":
+            raise SystemExit("--reuse-retrieval has no index to find v4's method templates in")
         from answer import answer
 
         retriever = SavedRetrieval(reuse_retrieval)
@@ -437,6 +439,12 @@ def _base_config(system: str) -> dict:
         import answer
         cfg["answer_prompt"] = {"version": config.ANSWER_PROMPT,
                                 "hash": hashlib.sha1(answer.SYSTEM.encode()).hexdigest()[:10]}
+    if config.ANSWER_PROMPT == "v4":
+        import templates
+        cfg["answer_step"] = {"calculator": True, "templates": templates.N_TEMPLATES,
+                              "template_max_tokens": templates.MAX_TEMPLATE_TOKENS,
+                              "template_min_figures": templates.MIN_FIGURES,
+                              "checklist": system in ("agent", "phase5", "phase6")}
     return cfg
 
 
@@ -610,9 +618,10 @@ def rescore(run_dir: Path) -> None:
         r["recall"], r["all_gold_hit"] = retrieval_recall(item["gold_docs"], r["retrieved"], catalog, chunks_meta)
         r["gold_slots_hit"] = gold_slot_hits(item["gold_docs"], r["retrieved"], catalog, chunks_meta)
         if r.get("raw_answer"):                  # Phase 6 grounding check: regex only, no LLM
-            from answer import ungrounded_references
+            from answer import assumed_rules, ungrounded_references
             sent = [chunks_meta[c] for c in r.get("sources_sent") or r["retrieved"]]
-            r["trace"] = {**(r.get("trace") or {}), "ungrounded_refs": ungrounded_references(r["raw_answer"], sent)}
+            r["trace"] = {**(r.get("trace") or {}), "ungrounded_refs":
+                          ungrounded_references(r["raw_answer"], sent) + assumed_rules(r["raw_answer"], sent, item["question"])}
     with (run_dir / "results.jsonl").open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")

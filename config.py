@@ -149,6 +149,7 @@ HAIKU_KEEP_TRUNCATED_ROLES = ("answer",)
 HAIKU_JSON_ROLES = ("plan", "sufficiency", "router", "judge")
 # ANSWER_PROMPT=v2 adds two rules to the answer prompt (compute in full; cite only source facts).
 # v3 = rules/rates/thresholds from the sources only, arithmetic always completed (answer.SYSTEM_V3).
+# v4 = v3 + calculator (calc.py) + method templates (templates.py) + checklist (answer.SYSTEM_V4).
 # Opt-in so the unfinished NVIDIA runs keep the prompt they started with; recorded in run_config.
 ANSWER_PROMPT = os.environ.get("ANSWER_PROMPT", "v1")
 # Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
