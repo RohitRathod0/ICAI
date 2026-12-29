@@ -25,6 +25,8 @@ MAX_BITS = 512               # size limit of a value's numerator / denominator
 _TOKEN = re.compile(r"\s*(?:(?P<num>\d{1,3}(?:,\d{2,3})*,\d{3}(?!\d)(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
                     r"|(?P<round>round\b)|(?P<op>[-+*/%(),]))")
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+# Haiku also writes a block as a CALC line and a code fence, or as a ```calc fence.
+_FENCED = re.compile(r"(?:^[ \t*#]*CALC[ \t*:]*\n\s*```\w*|^[ \t]*```calc)[ \t]*\n(.*?)(?:^[ \t]*```[ \t]*$|\Z)", re.I | re.S | re.M)
 _BLOCK_OR_USE = re.compile(r"<CALC>(?P<block>.*?)(?:</CALC>|\Z)|\{\{(?P<use>[^{}]*)\}\}", re.I | re.S)
 
 
@@ -188,6 +190,7 @@ def render(text: str) -> tuple[str, dict]:
     A step that cannot be evaluated stays visible as [not computed]; it is never guessed."""
     stats: dict = {"calcs": 0, "uses": 0, "errors": []}
     names: dict[str, Fraction] = {}
+    text = _FENCED.sub(lambda m: f"<CALC>\n{m.group(1)}</CALC>", text)
     pieces, uses, pos = [], [], 0
     for m in _BLOCK_OR_USE.finditer(text):
         pieces.append(text[pos:m.start()])

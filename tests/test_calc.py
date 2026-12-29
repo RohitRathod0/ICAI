@@ -65,3 +65,10 @@ def test_render_unclosed_block_and_plain_text():
 
 def test_render_uses_latest_value_at_that_point():
     assert calc.render("<CALC>\nx = 1\n</CALC>{{x}}<CALC>\nx = 2\n</CALC>{{x}}")[0] == "- X = 11- X = 22"
+
+
+@pytest.mark.parametrize("block", ["CALC\n```\na = 1 + 1\n```\n", "**CALC**\n\n```text\na = 1 + 1\n```\n", "```calc\na = 1 + 1\n```\n"])
+def test_render_fenced_blocks(block):
+    assert calc.render("x\n" + block + "is {{a}}") == ("x\n- A = 1 + 1 = 2\nis 2", {"calcs": 1, "uses": 1, "errors": []})
+    code = "```python\na = 1\n```"
+    assert calc.render(code)[0] == code
