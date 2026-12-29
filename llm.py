@@ -321,14 +321,14 @@ def _haiku_client():
 
 
 def _haiku_once(system: str, msgs: list[dict], max_tokens: int, effort: str, role: str,
-                est_tokens: int):
+                est_tokens: int, thinking: bool = False):
     worst = est_tokens * config.HAIKU_PRICE_IN + max_tokens * config.HAIKU_PRICE_OUT
     spent = haiku_spent()
     if spent + worst >= config.HAIKU_SPEND_CAP_USD:
         raise HaikuStop(f"Haiku spend cap: ${spent:.4f} spent, this call could reach "
                         f"${spent + worst:.4f} >= ${config.HAIKU_SPEND_CAP_USD:.2f}")
     kwargs = {"model": config.HAIKU_MODEL, "max_tokens": max_tokens, "messages": msgs,
-              "thinking": {"type": "disabled"}, "output_config": {"effort": effort}}
+              "thinking": {"type": "adaptive" if thinking else "disabled"}, "output_config": {"effort": effort}}
     if system:
         kwargs["system"] = system
     try:
@@ -339,7 +339,7 @@ def _haiku_once(system: str, msgs: list[dict], max_tokens: int, effort: str, rol
         raise HaikuStop(f"Haiku API error ({role}): {type(exc).__name__}: {str(exc)[:300]}") from exc
     usd = haiku_cost(resp.usage)
     total = _record_haiku({"role": role, "model": getattr(resp, "model", None), "max_tokens": max_tokens,
-                           "effort": effort, "input_tokens": resp.usage.input_tokens,
+                           "effort": effort, "thinking": thinking, "input_tokens": resp.usage.input_tokens,
                            "output_tokens": resp.usage.output_tokens, "est_input": est_tokens,
                            "stop_reason": resp.stop_reason}, usd)
     if resp.usage.input_tokens > config.HAIKU_MAX_PROMPT_TOKENS:
@@ -361,14 +361,16 @@ def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, 
     est = int(_prompt_tokens(messages) * config.HAIKU_PROMPT_EST_FACTOR)
     if est > config.HAIKU_MAX_PROMPT_TOKENS:
         raise HaikuStop(f"Haiku prompt estimate {est} tokens > {config.HAIKU_MAX_PROMPT_TOKENS} ({role})")
-    max_tokens = config.HAIKU_ROLE_MAX_TOKENS[role]
+    thinking = role == "answer" and config.HAIKU_ANSWER_THINKING       # every other role: off
+    max_tokens = config.HAIKU_THINKING_ANSWER_MAX_TOKENS if thinking else config.HAIKU_ROLE_MAX_TOKENS[role]
+    retry_tokens = config.HAIKU_THINKING_RETRY_MAX_TOKENS if thinking else config.HAIKU_RETRY_MAX_TOKENS
     t0 = time.time()
-    resp = _haiku_once(system, msgs, max_tokens, effort, role, est)
+    resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking)
     prompt, completion, retried = resp.usage.input_tokens, resp.usage.output_tokens, False
     if resp.stop_reason == "max_tokens" and role in config.HAIKU_RETRY_ROLES:
-        print(f"[llm] haiku {role} cut at {max_tokens}: retrying once at {config.HAIKU_RETRY_MAX_TOKENS}")
-        max_tokens, retried = config.HAIKU_RETRY_MAX_TOKENS, True
-        resp = _haiku_once(system, msgs, max_tokens, effort, role, est)
+        print(f"[llm] haiku {role} cut at {max_tokens}: retrying once at {retry_tokens}")
+        max_tokens, retried = retry_tokens, True
+        resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking)
         prompt += resp.usage.input_tokens
         completion += resp.usage.output_tokens
     if resp.stop_reason == "max_tokens":
@@ -382,7 +384,7 @@ def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, 
     return {"cost_usd": None, "host": None, "finish_reason": "stop", "max_tokens": max_tokens,
             "text": extract_json(text) if json_mode else text, "prompt_tokens": prompt,
             "completion_tokens": completion, "seconds": round(time.time() - t0, 2),
-            "model": model, "provider": "anthropic", "retried_cut": retried}
+            "model": model, "provider": "anthropic", "retried_cut": retried, "thinking": thinking}
 
 
 # ---------------------------------------------------------------------------- chat

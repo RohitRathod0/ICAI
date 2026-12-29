@@ -372,6 +372,14 @@ def _base_config(system: str) -> dict:
                         "retry_roles": list(config.HAIKU_RETRY_ROLES),
                         "retry_max_tokens": config.HAIKU_RETRY_MAX_TOKENS,
                         "spend_cap_usd": config.HAIKU_SPEND_CAP_USD}
+        if config.HAIKU_ANSWER_THINKING:
+            cfg["haiku"]["answer_thinking"] = {"type": "adaptive",
+                                               "max_tokens": config.HAIKU_THINKING_ANSWER_MAX_TOKENS,
+                                               "retry_max_tokens": config.HAIKU_THINKING_RETRY_MAX_TOKENS}
+    if config.ANSWER_PROMPT != "v1":                  # only v2 runs get this key
+        import answer
+        cfg["answer_prompt"] = {"version": config.ANSWER_PROMPT,
+                                "hash": hashlib.sha1(answer.SYSTEM.encode()).hexdigest()[:10]}
     return cfg
 
 

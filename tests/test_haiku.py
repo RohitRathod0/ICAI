@@ -60,7 +60,7 @@ def test_request_shape(fake):
     assert kw["model"] == "claude-haiku-5-5"
     assert kw["thinking"] == {"type": "disabled"}
     assert kw["output_config"] == {"effort": "low"}
-    assert kw["max_tokens"] == 600                    # role cap, not the caller's 9999
+    assert kw["max_tokens"] == 1000                   # role cap, not the caller's 9999
     assert kw["system"] == "You answer."
     assert kw["messages"] == [{"role": "user", "content": "Q?"}]
     assert "temperature" not in kw and "top_p" not in kw
@@ -176,3 +176,37 @@ def test_other_providers_ignore_role(monkeypatch):
     monkeypatch.setattr(llm, "_pace", lambda p: None)
     llm.chat(MSG, model="qwen/qwen4-35b-a3b", role="judge", max_tokens=1000)
     assert seen["max_tokens"] == config.NVIDIA_MIN_MAX_TOKENS and "role" not in seen
+
+
+def test_thinking_on_for_answer_only(fake, monkeypatch):
+    monkeypatch.setattr(config, "HAIKU_ANSWER_THINKING", True)
+    msgs = fake(reply(), reply(), reply(stop="max_tokens"), reply())
+    llm.chat(MSG, model="claude-haiku-5-5", role="judge")
+    llm.chat(MSG, model="claude-haiku-5-5", role="plan")
+    r = llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    j, p, a1, a2 = msgs.calls
+    assert j["thinking"] == p["thinking"] == {"type": "disabled"}
+    assert a1["thinking"] == a2["thinking"] == {"type": "adaptive"}
+    assert "budget_tokens" not in str(a1)
+    assert (a1["max_tokens"], a2["max_tokens"]) == (5500, 7000) and r["thinking"]
+
+
+def test_thinking_off_by_default(fake):
+    msgs = fake(reply())
+    llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    assert msgs.calls[0]["thinking"] == {"type": "disabled"} and msgs.calls[0]["max_tokens"] == 2500
+
+
+def test_raised_caps():
+    assert config.HAIKU_ROLE_MAX_TOKENS["plan"] == 1500 and config.HAIKU_ROLE_MAX_TOKENS["judge"] == 1000
+
+
+def test_answer_prompt_v2(monkeypatch):
+    import importlib
+    import answer
+    monkeypatch.setattr(config, "ANSWER_PROMPT", "v2")
+    v2 = importlib.reload(answer).SYSTEM
+    monkeypatch.setattr(config, "ANSWER_PROMPT", "v1")
+    v1 = importlib.reload(answer).SYSTEM
+    assert "never refuse to compute" in v2 and "don't cite your own calculations" in v2
+    assert "never refuse" not in v1 and v2.startswith(v1)

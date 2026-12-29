@@ -26,6 +26,14 @@ Rules:
 - AS (CA Inter, Accounting Standards) and Ind AS (CA Final) are different frameworks. Do not mix them unless the question asks for a comparison; if you compare, label which framework each point belongs to.
 - For numerical questions, show the working step by step and cite the source of every rate, threshold or limit you use.
 - Be concise and exam-oriented."""
+SYSTEM_V2_RULES = """
+- Work out every computation and journal entry in full; never refuse to compute.
+- Cite only facts/rules taken from the sources; don't cite your own calculations or method statements."""
+SYSTEM_V1 = SYSTEM
+if config.ANSWER_PROMPT == "v2":
+    SYSTEM = SYSTEM + SYSTEM_V2_RULES
+elif config.ANSWER_PROMPT != "v1":
+    raise RuntimeError(f"ANSWER_PROMPT must be v1 or v2, not {config.ANSWER_PROMPT!r}")
 
 
 def citation_tag(c: dict) -> str:

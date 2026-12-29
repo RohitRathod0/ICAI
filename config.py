@@ -125,10 +125,19 @@ HAIKU_PROMPT_EST_FACTOR = 1.3        # cl100k count x this = Haiku token estimat
 HAIKU_SPEND_CAP_USD = float(os.environ.get("HAIKU_SPEND_CAP_USD", "2.0"))
 HAIKU_LEDGER = DATA_DIR / "haiku_spend.json"
 HAIKU_CALL_LOG = DATA_DIR / "haiku_calls.jsonl"
-HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 800, "sufficiency": 600,
-                         "judge": 600, "router": 300, "map": 600}
+HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 1500, "sufficiency": 600,
+                         "judge": 1000, "router": 300, "map": 600}
 HAIKU_RETRY_ROLES = ("answer", "reduce")   # a cut reply is retried once at HAIKU_RETRY_MAX_TOKENS
 HAIKU_RETRY_MAX_TOKENS = 4000
+# HAIKU_ANSWER_THINKING=1: adaptive thinking for the answer role only (every other role keeps it
+# off). Haiku 5.5 has no thinking budget (budget_tokens is a 400), so max_tokens caps thinking +
+# answer together: ~3000 thinking + the usual 2500 answer; a cut reply is retried once at 7000.
+HAIKU_ANSWER_THINKING = os.environ.get("HAIKU_ANSWER_THINKING", "0") == "1"
+HAIKU_THINKING_ANSWER_MAX_TOKENS = 5500
+HAIKU_THINKING_RETRY_MAX_TOKENS = 7000
+# ANSWER_PROMPT=v2 adds two rules to the answer prompt (compute in full; cite only source facts).
+# Opt-in so the unfinished NVIDIA runs keep the prompt they started with; recorded in run_config.
+ANSWER_PROMPT = os.environ.get("ANSWER_PROMPT", "v1")
 # Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
 # Gemini, everything else Groq. eval.py records provider + model for every role per run.
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")                 # answer
