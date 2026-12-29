@@ -117,7 +117,7 @@ def _map_prompt(question: str, chunks: list[dict]) -> str:
 def map_doc(question: str, doc: dict) -> dict:
     resp = llm.chat([{"role": "system", "content": MAP},
                      {"role": "user", "content": _map_prompt(question, doc["chunks"])}],
-                    model=config.WIDE_MAP_MODEL, max_tokens=1500)
+                    model=config.WIDE_MAP_MODEL, max_tokens=1500, role="map")
     text = normalize_citation_marks((resp.get("text") or "").strip())
     relevant = bool(text) and not text.upper().startswith(NOT_RELEVANT)
     cited = sorted({int(n) for n in re.findall(r"\[(\d{1,2})\]", text) if 1 <= int(n) <= len(doc["chunks"])})
@@ -178,7 +178,7 @@ def reduce(question: str, docs: list[dict], maps: list[dict]) -> dict:
     def call(bl):
         user = "Document extracts:\n\n" + "\n\n---\n\n".join(bl) + f"\n\n===\n\nQuestion: {question}"
         return llm.chat([{"role": "system", "content": REDUCE}, {"role": "user", "content": user}],
-                        model=config.LLM_MODEL)
+                        model=config.LLM_MODEL, role="reduce")
 
     resp, retried = call(blocks), False
     if resp.get("finish_reason") == "length" and len(blocks) > 1:

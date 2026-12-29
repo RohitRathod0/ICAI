@@ -156,7 +156,8 @@ def judge_correctness(item: dict, answer_text: str) -> dict:
     user = (f"Question:\n{item['question'][:4000]}\n\nOfficial answer:\n{item['official_answer'][:5000]}"
             f"\n\nCandidate answer:\n{answer_text[:6000]}")
     resp = llm.chat([{"role": "system", "content": JUDGE_CORRECTNESS}, {"role": "user", "content": user}],
-                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=1000)
+                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=1000,
+                    role="judge")
     out = json.loads(resp["text"])
     score = float(out.get("score", 0))
     return {"score": score if score in (0.0, 0.5, 1.0) else 0.0, "reason": out.get("reason", "")}
@@ -171,7 +172,7 @@ def judge_slots(item: dict, answer_text: str) -> dict:
                 f"Official key for this part:\n{part['key']}\n\nCandidate answer (full):\n{answer_text or ''}")
         resp = llm.chat([{"role": "system", "content": JUDGE_SLOT}, {"role": "user", "content": user}],
                         model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT,
-                        max_tokens=1000)
+                        max_tokens=1000, role="judge")
         out = json.loads(resp["text"])
         score = float(out.get("score", 0))
         slots.append({"slot": part["slot"], "score": score if score in (0.0, 0.5, 1.0) else 0.0,
@@ -239,7 +240,8 @@ def judge_citations(raw_answer: str, sources: list[dict]) -> dict:
                           for i, (t, ns) in enumerate(claims, 1))
     resp = llm.chat([{"role": "system", "content": JUDGE_CITATIONS},
                      {"role": "user", "content": f"{src_txt}\n\n===\n\n{claim_txt}"}],
-                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=3000)
+                    model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=3000,
+                    role="judge")
     verdicts = json.loads(resp["text"]).get("verdicts", [])
     expected = {(i, n) for i, (_, ns) in enumerate(claims, 1) for n in ns}
     got = parse_verdicts(verdicts)
@@ -365,6 +367,11 @@ def _base_config(system: str) -> dict:
         cfg["max_hops"] = agent.MAX_HOPS
         cfg["wide"] = {"max_docs": config.WIDE_MAX_DOCS, "chunks_per_doc": config.WIDE_CHUNKS_PER_DOC,
                        "map_concurrency": config.WIDE_MAP_CONCURRENCY, "max_concepts": config.WIDE_MAX_CONCEPTS}
+    if any(r["provider"] == "anthropic" for r in cfg["roles"].values()):     # only Haiku runs get this key
+        cfg["haiku"] = {"thinking": "disabled", "role_max_tokens": config.HAIKU_ROLE_MAX_TOKENS,
+                        "retry_roles": list(config.HAIKU_RETRY_ROLES),
+                        "retry_max_tokens": config.HAIKU_RETRY_MAX_TOKENS,
+                        "spend_cap_usd": config.HAIKU_SPEND_CAP_USD}
     return cfg
 
 

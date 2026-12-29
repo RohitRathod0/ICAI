@@ -12,6 +12,7 @@ opentelemetry-api==1.46.2
 opentelemetry-sdk==1.46.2
 rank_bm25>=0.2.2
 openai>=1.40
+anthropic==2.25.0
 python-dotenv>=1.0
 fastapi==0.170.1
 uvicorn>=0.30

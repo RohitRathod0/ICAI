@@ -90,7 +90,7 @@ def plan(question: str, catalog: dict[str, set[str]]) -> tuple[list[dict], dict]
     cat_txt = "\n".join(f"- {lvl}: " + "; ".join(sorted(subs)) for lvl, subs in sorted(catalog.items()))
     resp = llm.chat([{"role": "system", "content": PLANNER.format(max_subq=MAX_SUBQ, catalog=cat_txt)},
                      {"role": "user", "content": question}], model=config.PLANNER_MODEL,
-                    json_mode=True, max_tokens=3000)
+                    json_mode=True, max_tokens=3000, role="plan")
     try:
         raw = json.loads(resp["text"])
     except json.JSONDecodeError:
@@ -110,7 +110,8 @@ def route(question: str, force_wide: bool = False) -> dict:
     (the ROUTE prompt is unchanged) and always routes wide; with no concepts, the question is one."""
     msgs = [{"role": "system", "content": ROUTE.format(max_concepts=config.WIDE_MAX_CONCEPTS)},
             {"role": "user", "content": question + (WIDE_FORCED_NOTE if force_wide else "")}]
-    kw = dict(model=config.PLANNER_MODEL, json_mode=True, reasoning_effort=config.ROUTER_REASONING_EFFORT)
+    kw = dict(model=config.PLANNER_MODEL, json_mode=True, reasoning_effort=config.ROUTER_REASONING_EFFORT,
+              role="router")
     resp = llm.chat(msgs, max_tokens=config.ROUTER_MAX_TOKENS, token_floor=False, **kw)
     retried = resp.get("finish_reason") == "length"
     if retried:                                   # cut reply: once more with the provider's floor
@@ -185,7 +186,7 @@ def check_sufficiency(question: str, subs: list[dict], rankings: list[list[dict]
         parts.append(f"Sub-question {i}: {sub['query']}\nExcerpts:\n{ev}\n")
     try:
         resp = llm.chat([{"role": "system", "content": SUFFICIENCY}, {"role": "user", "content": "\n".join(parts)}],
-                        model=config.SUFFICIENCY_MODEL, json_mode=True, max_tokens=3000)
+                        model=config.SUFFICIENCY_MODEL, json_mode=True, max_tokens=3000, role="sufficiency")
     except llm.DailyLimitError:
         raise
     except Exception as exc:   # e.g. Groq 400 "Failed to generate JSON": no verdict -> covered

@@ -87,7 +87,7 @@ def build_user_prompt(question: str, chunks: list[dict],
 def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -> dict:
     user, sent = build_user_prompt(question, chunks)
     resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
-                    model=model)
+                    model=model, role="answer")
     retried = False
     if resp.get("finish_reason") == "length" and len(sent) > 1:
         # Output cut (the TPM cap left too little room after a long prompt): retry once
@@ -97,7 +97,7 @@ def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -
         if len(sent2) < len(sent):
             first = resp
             resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user2}],
-                            model=model, max_tokens=config.RETRY_OUTPUT_TOKENS)
+                            model=model, max_tokens=config.RETRY_OUTPUT_TOKENS, role="answer")
             for key in ("prompt_tokens", "completion_tokens", "seconds"):
                 resp[key] += first[key]
             sent, retried = sent2, True

@@ -1,0 +1,178 @@
+"""Haiku provider: model guard, thinking off, role max_tokens, cut-off retry, refusal, spend cap,
+prompt-size guard. A fake client stands in for the API: no network."""
+from types import SimpleNamespace as NS
+
+import pytest
+
+import config
+import llm
+
+
+class FakeMessages:
+    def __init__(self, replies):
+        self.replies, self.calls = list(replies), []
+
+    def create(self, **kw):
+        self.calls.append(kw)
+        r = self.replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+def reply(text="ok", stop="end_turn", inp=1000, out=200):
+    return NS(content=[NS(type="text", text=text)], stop_reason=stop, stop_details=None,
+              model=config.HAIKU_MODEL,
+              usage=NS(input_tokens=inp, output_tokens=out, cache_creation_input_tokens=0,
+                       cache_read_input_tokens=0))
+
+
+@pytest.fixture
+def fake(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "HAIKU_LEDGER", tmp_path / "spend.json")
+    monkeypatch.setattr(config, "HAIKU_CALL_LOG", tmp_path / "calls.jsonl")
+    monkeypatch.setattr(config, "HAIKU_SPEND_CAP_USD", 2.0)
+
+    def install(*replies):
+        msgs = FakeMessages(replies)
+        monkeypatch.setitem(llm._clients, "anthropic", NS(messages=msgs))
+        return msgs
+    return install
+
+
+MSG = [{"role": "system", "content": "You answer."}, {"role": "user", "content": "Q?"}]
+
+
+def test_provider_and_model_guard(fake):
+    assert llm.provider_of("claude-haiku-5-5") == "anthropic"
+    msgs = fake(reply())
+    for other in ("claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"):
+        with pytest.raises(llm.HaikuStop):
+            llm.chat(MSG, model=other, role="answer")
+    assert msgs.calls == []
+
+
+def test_request_shape(fake):
+    msgs = fake(reply('```json\n{"a": 1}\n```'))
+    r = llm.chat(MSG, model="claude-haiku-5-5", json_mode=True, reasoning_effort="low", role="judge",
+                 max_tokens=9999)
+    kw = msgs.calls[0]
+    assert kw["model"] == "claude-haiku-5-5"
+    assert kw["thinking"] == {"type": "disabled"}
+    assert kw["output_config"] == {"effort": "low"}
+    assert kw["max_tokens"] == 600                    # role cap, not the caller's 9999
+    assert kw["system"] == "You answer."
+    assert kw["messages"] == [{"role": "user", "content": "Q?"}]
+    assert "temperature" not in kw and "top_p" not in kw
+    assert r["text"] == '{"a": 1}' and r["provider"] == "anthropic"
+
+
+@pytest.mark.parametrize("role,cap", list(config.HAIKU_ROLE_MAX_TOKENS.items()))
+def test_role_caps(fake, role, cap):
+    msgs = fake(reply())
+    llm.chat(MSG, model="claude-haiku-5-5", role=role)
+    assert msgs.calls[0]["max_tokens"] == cap
+
+
+def test_unknown_role_and_high_effort_refused(fake):
+    msgs = fake(reply())
+    with pytest.raises(llm.HaikuStop):
+        llm.chat(MSG, model="claude-haiku-5-5")
+    with pytest.raises(llm.HaikuStop):
+        llm.chat(MSG, model="claude-haiku-5-5", role="answer", reasoning_effort="xhigh")
+    assert msgs.calls == []
+
+
+def test_answer_cut_retried_once_at_4000(fake):
+    msgs = fake(reply(stop="max_tokens", out=2500), reply("full", out=3000))
+    r = llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    assert [c["max_tokens"] for c in msgs.calls] == [2500, 4000]
+    assert r["text"] == "full" and r["retried_cut"] and r["completion_tokens"] == 5500
+
+
+def test_reduce_cut_twice_stops(fake):
+    msgs = fake(reply(stop="max_tokens"), reply(stop="max_tokens"))
+    with pytest.raises(llm.HaikuStop, match="after the retry"):
+        llm.chat(MSG, model="claude-haiku-5-5", role="reduce")
+    assert [c["max_tokens"] for c in msgs.calls] == [4000, 4000]
+
+
+def test_other_role_cut_stops_without_retry(fake):
+    msgs = fake(reply(stop="max_tokens"))
+    with pytest.raises(llm.HaikuStop):
+        llm.chat(MSG, model="claude-haiku-5-5", role="sufficiency")
+    assert len(msgs.calls) == 1
+
+
+def test_refusal_and_api_error_stop(fake):
+    fake(reply(stop="refusal"))
+    with pytest.raises(llm.HaikuStop, match="refused"):
+        llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    fake(RuntimeError("overloaded"))
+    with pytest.raises(llm.HaikuStop, match="API error"):
+        llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+
+
+def test_haikustop_is_reraised_by_broad_handlers():
+    assert issubclass(llm.HaikuStop, llm.DailyLimitError)
+
+
+def test_cost_and_ledger(fake):
+    fake(reply(inp=10_000, out=1_000), reply(inp=10_000, out=1_000))
+    llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    assert llm.haiku_spent() == pytest.approx(2 * (10_000 * 0.10 + 1_000 * 0.50) / 1e6)
+    assert len(config.HAIKU_CALL_LOG.read_text().splitlines()) == 2
+
+
+def test_long_prompt_price():
+    u = NS(input_tokens=150_000, output_tokens=0, cache_creation_input_tokens=0, cache_read_input_tokens=0)
+    assert llm.haiku_cost(u) == pytest.approx(150_000 * 0.50 / 1e6)
+
+
+def test_spend_cap_blocks_before_call(fake, monkeypatch):
+    config.HAIKU_LEDGER.write_text('{"usd": 1.999}')
+    msgs = fake(reply())
+    with pytest.raises(llm.HaikuStop, match="spend cap"):
+        llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    assert msgs.calls == []
+
+
+def test_spend_cap_reached_after_call_stops(fake, monkeypatch):
+    # worst-case pre-check passes (max_tokens 1), but the usage reported pushes the total past the cap
+    monkeypatch.setattr(config, "HAIKU_SPEND_CAP_USD", 0.0015)
+    monkeypatch.setattr(config, "HAIKU_ROLE_MAX_TOKENS", {**config.HAIKU_ROLE_MAX_TOKENS, "router": 1})
+    fake(reply(inp=1000, out=3000))
+    with pytest.raises(llm.HaikuStop, match="cap reached"):
+        llm.chat(MSG, model="claude-haiku-5-5", role="router")
+
+
+def test_prompt_size_guard(fake):
+    msgs = fake(reply())
+    big = [{"role": "user", "content": "word " * 90_000}]      # ~90K cl100k x 1.3 > 100K
+    with pytest.raises(llm.HaikuStop, match="estimate"):
+        llm.chat(big, model="claude-haiku-5-5", role="answer")
+    assert msgs.calls == []
+
+
+def test_server_reported_large_prompt_stops(fake):
+    fake(reply(inp=120_000, out=10))
+    with pytest.raises(llm.HaikuStop, match="100K"):
+        llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+
+
+def test_other_providers_ignore_role(monkeypatch):
+    seen = {}
+
+    class C:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw):
+                    seen.update(kw)
+                    return NS(usage=NS(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+                              choices=[NS(finish_reason="stop", message=NS(content="x"))])
+    monkeypatch.setitem(llm._clients, "nvidia", C)
+    monkeypatch.setattr(llm, "_pace", lambda p: None)
+    llm.chat(MSG, model="qwen/qwen4-35b-a3b", role="judge", max_tokens=1000)
+    assert seen["max_tokens"] == config.NVIDIA_MIN_MAX_TOKENS and "role" not in seen

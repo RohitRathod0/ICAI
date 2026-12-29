@@ -37,7 +37,14 @@ class DailyLimitError(RuntimeError):
 COST_USD = 0.0          # running OpenRouter cost of this process (eval.py reads it per question)
 
 
+class HaikuStop(DailyLimitError):
+    """Haiku run must stop: spend cap, prompt too large, cut-off reply, refusal, API error or a
+    non-Haiku Claude model. A DailyLimitError, so every broad handler re-raises it."""
+
+
 def provider_of(model: str) -> str:
+    if model.startswith("claude-"):
+        return "anthropic"
     if model.startswith("or:"):
         return "openrouter"
     if model.startswith("nvidia/") or model in config.NVIDIA_OTHER_MODELS:
@@ -258,14 +265,138 @@ def _handle_gemini_error(exc, attempt: int, retries: int) -> float:
     raise exc
 
 
+# ---------------------------------------------------------------------------- Anthropic (Haiku)
+_ledger_lock = threading.Lock()
+_ALLOWED_EFFORT = ("low", "medium", "high")     # thinking "disabled" is allowed only at high or below
+
+
+def haiku_spent() -> float:
+    """Total USD spent on Haiku so far, over every process (the ledger file)."""
+    try:
+        return float(json.loads(config.HAIKU_LEDGER.read_text(encoding="utf-8")).get("usd", 0.0))
+    except (FileNotFoundError, ValueError):
+        return 0.0
+
+
+def haiku_cost(usage) -> float:
+    """USD of one response from its usage block (cache writes 1.25x, reads 0.1x input)."""
+    g = lambda k: getattr(usage, k, 0) or 0                       # noqa: E731
+    cache_w, cache_r = g("cache_creation_input_tokens"), g("cache_read_input_tokens")
+    inp = g("input_tokens") + cache_w + cache_r
+    factor = config.HAIKU_LONG_PRICE_FACTOR if inp > config.HAIKU_MAX_PROMPT_TOKENS else 1
+    return factor * ((g("input_tokens") + 1.25 * cache_w + 0.1 * cache_r) * config.HAIKU_PRICE_IN
+                     + g("output_tokens") * config.HAIKU_PRICE_OUT)
+
+
+def _record_haiku(rec: dict, usd: float) -> float:
+    """Add one call's cost to the ledger and the call log; returns the new total."""
+    with _ledger_lock:
+        total = haiku_spent() + usd
+        led = {"usd": round(total, 6), "updated": datetime.now().isoformat(timespec="seconds")}
+        config.HAIKU_LEDGER.write_text(json.dumps(led), encoding="utf-8")
+        with config.HAIKU_CALL_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": led["updated"], **rec, "usd": round(usd, 6),
+                                "total_usd": led["usd"]}) + "\n")
+    global COST_USD
+    COST_USD += usd
+    return total
+
+
+def extract_json(text: str) -> str:
+    """The JSON object of a reply: code fences stripped, first '{' to last '}'."""
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    i, j = t.find("{"), t.rfind("}")
+    return t[i:j + 1] if i != -1 and j > i else t
+
+
+def _haiku_client():
+    if "anthropic" not in _clients:
+        import anthropic
+        if not config.ANTHROPIC_API_KEY:
+            raise HaikuStop("No Anthropic key: set ANTHROPIC_API_KEY in .env")
+        # max_retries=0: any API error stops the run (no silent retries, no other model)
+        _clients["anthropic"] = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY, max_retries=0,
+                                                    timeout=300)
+    return _clients["anthropic"]
+
+
+def _haiku_once(system: str, msgs: list[dict], max_tokens: int, effort: str, role: str,
+                est_tokens: int):
+    worst = est_tokens * config.HAIKU_PRICE_IN + max_tokens * config.HAIKU_PRICE_OUT
+    spent = haiku_spent()
+    if spent + worst >= config.HAIKU_SPEND_CAP_USD:
+        raise HaikuStop(f"Haiku spend cap: ${spent:.4f} spent, this call could reach "
+                        f"${spent + worst:.4f} >= ${config.HAIKU_SPEND_CAP_USD:.2f}")
+    kwargs = {"model": config.HAIKU_MODEL, "max_tokens": max_tokens, "messages": msgs,
+              "thinking": {"type": "disabled"}, "output_config": {"effort": effort}}
+    if system:
+        kwargs["system"] = system
+    try:
+        resp = _haiku_client().messages.create(**kwargs)
+    except HaikuStop:
+        raise
+    except Exception as exc:
+        raise HaikuStop(f"Haiku API error ({role}): {type(exc).__name__}: {str(exc)[:300]}") from exc
+    usd = haiku_cost(resp.usage)
+    total = _record_haiku({"role": role, "model": getattr(resp, "model", None), "max_tokens": max_tokens,
+                           "effort": effort, "input_tokens": resp.usage.input_tokens,
+                           "output_tokens": resp.usage.output_tokens, "est_input": est_tokens,
+                           "stop_reason": resp.stop_reason}, usd)
+    if resp.usage.input_tokens > config.HAIKU_MAX_PROMPT_TOKENS:
+        raise HaikuStop(f"Haiku prompt was {resp.usage.input_tokens} tokens (> 100K, 5x price)")
+    if total >= config.HAIKU_SPEND_CAP_USD:
+        raise HaikuStop(f"Haiku spend cap reached: ${total:.4f}")
+    return resp
+
+
+def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, role: str | None) -> dict:
+    if model != config.HAIKU_MODEL:
+        raise HaikuStop(f"Refusing Claude model {model}: only {config.HAIKU_MODEL} is allowed")
+    if role not in config.HAIKU_ROLE_MAX_TOKENS:
+        raise HaikuStop(f"Haiku call without a known role ({role!r}): no max_tokens for it")
+    if effort not in _ALLOWED_EFFORT:
+        raise HaikuStop(f"Haiku effort {effort!r} not allowed with thinking disabled")
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    msgs = [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"]
+    est = int(_prompt_tokens(messages) * config.HAIKU_PROMPT_EST_FACTOR)
+    if est > config.HAIKU_MAX_PROMPT_TOKENS:
+        raise HaikuStop(f"Haiku prompt estimate {est} tokens > {config.HAIKU_MAX_PROMPT_TOKENS} ({role})")
+    max_tokens = config.HAIKU_ROLE_MAX_TOKENS[role]
+    t0 = time.time()
+    resp = _haiku_once(system, msgs, max_tokens, effort, role, est)
+    prompt, completion, retried = resp.usage.input_tokens, resp.usage.output_tokens, False
+    if resp.stop_reason == "max_tokens" and role in config.HAIKU_RETRY_ROLES:
+        print(f"[llm] haiku {role} cut at {max_tokens}: retrying once at {config.HAIKU_RETRY_MAX_TOKENS}")
+        max_tokens, retried = config.HAIKU_RETRY_MAX_TOKENS, True
+        resp = _haiku_once(system, msgs, max_tokens, effort, role, est)
+        prompt += resp.usage.input_tokens
+        completion += resp.usage.output_tokens
+    if resp.stop_reason == "max_tokens":
+        raise HaikuStop(f"Haiku {role} reply cut at max_tokens={max_tokens}"
+                        + (" (after the retry)" if retried else ""))
+    if resp.stop_reason == "refusal":
+        raise HaikuStop(f"Haiku refused ({role}): {getattr(resp, 'stop_details', None)}")
+    if resp.stop_reason not in ("end_turn", "stop_sequence"):
+        raise HaikuStop(f"Haiku stop_reason {resp.stop_reason!r} ({role})")
+    text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
+    return {"cost_usd": None, "host": None, "finish_reason": "stop", "max_tokens": max_tokens,
+            "text": extract_json(text) if json_mode else text, "prompt_tokens": prompt,
+            "completion_tokens": completion, "seconds": round(time.time() - t0, 2),
+            "model": model, "provider": "anthropic", "retried_cut": retried}
+
+
 # ---------------------------------------------------------------------------- chat
 def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = False,
          reasoning_effort: str = config.REASONING_EFFORT, max_tokens: int = 4096, retries: int = 6,
-         token_floor: bool = True) -> dict:
+         token_floor: bool = True, role: str | None = None) -> dict:
     """Return {"text", "prompt_tokens", "completion_tokens", "seconds", "model", "provider",
     "finish_reason", "max_tokens"}. token_floor=False skips the NVIDIA output floor, for small
-    fixed-size replies (the router) whose caller handles a cut reply."""
+    fixed-size replies (the router) whose caller handles a cut reply. role names the call
+    (answer, reduce, plan, sufficiency, judge, router, map): Haiku takes its max_tokens from it;
+    other providers ignore it."""
     provider = provider_of(model)
+    if provider == "anthropic":
+        return _chat_haiku(messages, model, json_mode, reasoning_effort, role)
     if provider == "groq":
         max_tokens = fit_max_tokens(messages, max_tokens, model)
     if provider == "nvidia" and token_floor:

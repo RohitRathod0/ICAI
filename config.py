@@ -112,6 +112,23 @@ OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 # (provider.order=[host], allow_fallbacks=False), so every call of a run hits the same host.
 OPENROUTER_HOSTS = {"openai/gpt-oss-120b": os.environ.get("OR_HOST_120B", "groq"),
                     "openai/gpt-oss-20b": os.environ.get("OR_HOST_20B", "groq")}
+# Anthropic: only claude-haiku-5-5 is allowed (any other claude-* model is refused, no fallback).
+# Thinking disabled; max_tokens per role; a hard spend cap over a ledger kept across processes;
+# no prompt above HAIKU_MAX_PROMPT_TOKENS (Haiku's price is 5x above 100K).
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+HAIKU_MODEL = "claude-haiku-5-5"
+HAIKU_PRICE_IN = 0.10 / 1e6          # USD per input token, prompts up to 100K
+HAIKU_PRICE_OUT = 0.50 / 1e6
+HAIKU_LONG_PRICE_FACTOR = 5          # both rates above 100K input tokens
+HAIKU_MAX_PROMPT_TOKENS = 100_000
+HAIKU_PROMPT_EST_FACTOR = 1.3        # cl100k count x this = Haiku token estimate before a call
+HAIKU_SPEND_CAP_USD = float(os.environ.get("HAIKU_SPEND_CAP_USD", "2.0"))
+HAIKU_LEDGER = DATA_DIR / "haiku_spend.json"
+HAIKU_CALL_LOG = DATA_DIR / "haiku_calls.jsonl"
+HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 800, "sufficiency": 600,
+                         "judge": 600, "router": 300, "map": 600}
+HAIKU_RETRY_ROLES = ("answer", "reduce")   # a cut reply is retried once at HAIKU_RETRY_MAX_TOKENS
+HAIKU_RETRY_MAX_TOKENS = 4000
 # Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
 # Gemini, everything else Groq. eval.py records provider + model for every role per run.
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")                 # answer
