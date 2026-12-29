@@ -131,10 +131,14 @@ HAIKU_RETRY_ROLES = ("answer", "reduce")   # a cut reply is retried once at HAIK
 HAIKU_RETRY_MAX_TOKENS = 4000
 # HAIKU_ANSWER_THINKING=1: adaptive thinking for the answer role only (every other role keeps it
 # off). Haiku 5.5 has no thinking budget (budget_tokens is a 400), so max_tokens caps thinking +
-# answer together: ~3000 thinking + the usual 2500 answer; a cut reply is retried once at 7000.
+# answer together; thinking runs at HAIKU_THINKING_EFFORT; a cut reply is retried once.
 HAIKU_ANSWER_THINKING = os.environ.get("HAIKU_ANSWER_THINKING", "0") == "1"
-HAIKU_THINKING_ANSWER_MAX_TOKENS = 5500
-HAIKU_THINKING_RETRY_MAX_TOKENS = 7000
+HAIKU_THINKING_EFFORT = "low"
+HAIKU_THINKING_ANSWER_MAX_TOKENS = 8000
+HAIKU_THINKING_RETRY_MAX_TOKENS = 12000
+# An answer still cut after its retry is kept as truncated (trace flag answer_truncated), judged
+# as-is, and the run goes on. Any other role's cut reply still stops the run.
+HAIKU_KEEP_TRUNCATED_ROLES = ("answer",)
 # ANSWER_PROMPT=v2 adds two rules to the answer prompt (compute in full; cite only source facts).
 # Opt-in so the unfinished NVIDIA runs keep the prompt they started with; recorded in run_config.
 ANSWER_PROMPT = os.environ.get("ANSWER_PROMPT", "v1")

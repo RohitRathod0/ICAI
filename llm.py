@@ -362,6 +362,8 @@ def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, 
     if est > config.HAIKU_MAX_PROMPT_TOKENS:
         raise HaikuStop(f"Haiku prompt estimate {est} tokens > {config.HAIKU_MAX_PROMPT_TOKENS} ({role})")
     thinking = role == "answer" and config.HAIKU_ANSWER_THINKING       # every other role: off
+    if thinking:
+        effort = config.HAIKU_THINKING_EFFORT
     max_tokens = config.HAIKU_THINKING_ANSWER_MAX_TOKENS if thinking else config.HAIKU_ROLE_MAX_TOKENS[role]
     retry_tokens = config.HAIKU_THINKING_RETRY_MAX_TOKENS if thinking else config.HAIKU_RETRY_MAX_TOKENS
     t0 = time.time()
@@ -373,18 +375,22 @@ def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, 
         resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking)
         prompt += resp.usage.input_tokens
         completion += resp.usage.output_tokens
-    if resp.stop_reason == "max_tokens":
+    truncated = resp.stop_reason == "max_tokens" and retried and role in config.HAIKU_KEEP_TRUNCATED_ROLES
+    if truncated:
+        print(f"[llm] haiku {role} still cut at {max_tokens} after the retry: kept as truncated")
+    elif resp.stop_reason == "max_tokens":
         raise HaikuStop(f"Haiku {role} reply cut at max_tokens={max_tokens}"
                         + (" (after the retry)" if retried else ""))
     if resp.stop_reason == "refusal":
         raise HaikuStop(f"Haiku refused ({role}): {getattr(resp, 'stop_details', None)}")
-    if resp.stop_reason not in ("end_turn", "stop_sequence"):
+    if resp.stop_reason not in ("end_turn", "stop_sequence") and not truncated:
         raise HaikuStop(f"Haiku stop_reason {resp.stop_reason!r} ({role})")
     text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
     return {"cost_usd": None, "host": None, "finish_reason": "stop", "max_tokens": max_tokens,
             "text": extract_json(text) if json_mode else text, "prompt_tokens": prompt,
             "completion_tokens": completion, "seconds": round(time.time() - t0, 2),
-            "model": model, "provider": "anthropic", "retried_cut": retried, "thinking": thinking}
+            "model": model, "provider": "anthropic", "retried_cut": retried, "thinking": thinking,
+            "truncated": truncated}
 
 
 # ---------------------------------------------------------------------------- chat

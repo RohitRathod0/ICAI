@@ -371,9 +371,10 @@ def _base_config(system: str) -> dict:
         cfg["haiku"] = {"thinking": "disabled", "role_max_tokens": config.HAIKU_ROLE_MAX_TOKENS,
                         "retry_roles": list(config.HAIKU_RETRY_ROLES),
                         "retry_max_tokens": config.HAIKU_RETRY_MAX_TOKENS,
-                        "spend_cap_usd": config.HAIKU_SPEND_CAP_USD}
+                        "spend_cap_usd": config.HAIKU_SPEND_CAP_USD,
+                        "keep_truncated_roles": list(config.HAIKU_KEEP_TRUNCATED_ROLES)}
         if config.HAIKU_ANSWER_THINKING:
-            cfg["haiku"]["answer_thinking"] = {"type": "adaptive",
+            cfg["haiku"]["answer_thinking"] = {"type": "adaptive", "effort": config.HAIKU_THINKING_EFFORT,
                                                "max_tokens": config.HAIKU_THINKING_ANSWER_MAX_TOKENS,
                                                "retry_max_tokens": config.HAIKU_THINKING_RETRY_MAX_TOKENS}
     if config.ANSWER_PROMPT != "v1":                  # only v2 runs get this key

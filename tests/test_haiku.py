@@ -188,7 +188,8 @@ def test_thinking_on_for_answer_only(fake, monkeypatch):
     assert j["thinking"] == p["thinking"] == {"type": "disabled"}
     assert a1["thinking"] == a2["thinking"] == {"type": "adaptive"}
     assert "budget_tokens" not in str(a1)
-    assert (a1["max_tokens"], a2["max_tokens"]) == (5500, 7000) and r["thinking"]
+    assert (a1["max_tokens"], a2["max_tokens"]) == (8000, 12000) and r["thinking"]
+    assert a1["output_config"] == {"effort": "low"} and j["output_config"] == {"effort": "medium"}
 
 
 def test_thinking_off_by_default(fake):
@@ -210,3 +211,32 @@ def test_answer_prompt_v2(monkeypatch):
     v1 = importlib.reload(answer).SYSTEM
     assert "never refuse to compute" in v2 and "don't cite your own calculations" in v2
     assert "never refuse" not in v1 and v2.startswith(v1)
+
+
+def test_answer_cut_after_retry_kept_as_truncated(fake):
+    msgs = fake(reply("part", stop="max_tokens"), reply("longer part", stop="max_tokens"))
+    r = llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+    assert len(msgs.calls) == 2 and r["truncated"] and r["text"] == "longer part"
+    assert r["finish_reason"] == "stop"          # no fewer-sources retry in answer.py
+
+
+def test_truncated_answer_flag_reaches_trace(fake, monkeypatch):
+    import answer
+    fake(reply("x [1]", stop="max_tokens"), reply("x [1]", stop="max_tokens"))
+    monkeypatch.setattr(answer.generate, "__defaults__", ("claude-haiku-5-5",))   # default bound at import
+    monkeypatch.setattr(llm, "client", lambda *a, **k: (_ for _ in ()).throw(AssertionError("non-Haiku call")))
+    chunk = {"chunk_id": "c1", "text": "t", "level": "CA Inter", "subject": "Accounts", "part": None,
+             "doc_type": "study_material", "chapter": 1, "unit": None, "para_no": "1", "labels": [],
+             "page_start": 1, "doc_id": "d"}
+
+    class R:
+        def retrieve(self, q, f, k, trace):
+            return [chunk]
+    out = answer.answer("Q?", None, 8, R())
+    assert out["trace"]["answer_truncated"] is True
+
+
+def test_refusal_still_stops_answer(fake):
+    fake(reply(stop="refusal"))
+    with pytest.raises(llm.HaikuStop):
+        llm.chat(MSG, model="claude-haiku-5-5", role="answer")

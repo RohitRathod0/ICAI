@@ -330,6 +330,7 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
         "retrieved": [c["chunk_id"] for c in chunks],
         "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
                   "retried_truncated": out["retried_truncated"],
+                  "answer_truncated": out.get("answer_truncated", False),
                   "ungrounded_refs": out["ungrounded_refs"]},
         "tokens": route_tokens + plan_tokens + loop_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),

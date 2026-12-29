@@ -117,7 +117,7 @@ def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL) -
     return {"answer": answer, "raw_answer": raw, "citations": citations, "llm": resp,
             "ungrounded_refs": ungrounded,
             "llm_seconds": resp["seconds"], "sources_sent": [c["chunk_id"] for c in chunks],
-            "retried_truncated": retried}
+            "retried_truncated": retried, "answer_truncated": bool(resp.get("truncated"))}
 
 
 # ---------------------------------------------------------------------------- Phase 6 grounding
@@ -207,6 +207,7 @@ def answer(question: str, filters: dict | None = None, k: int = config.FINAL_K,
         "trace": {"retrieval": trace,
                   "sources_dropped": len(chunks) - len(out["sources_sent"]),
                   "retried_truncated": out["retried_truncated"],
+                  "answer_truncated": out.get("answer_truncated", False),
                   "ungrounded_refs": out["ungrounded_refs"]},
         "tokens": out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
