@@ -449,6 +449,8 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
     provider = provider_of(model)
     if provider == "anthropic":
         return _chat_haiku(messages, model, json_mode, reasoning_effort, role, json_schema)
+    if provider == "gemini" and not (config.ALLOW_GEMINI_ANSWER and role == "answer"):
+        raise RuntimeError(f"Refusing Gemini model {model} for role {role!r}: allowed only for answers with ALLOW_GEMINI_ANSWER=1")
     if provider == "groq":
         max_tokens = fit_max_tokens(messages, max_tokens, model)
     if provider == "nvidia" and token_floor:
@@ -472,6 +474,7 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
         try:
             if provider in ("mistral", "nvidia"):
                 _pace(provider)
+            t_call = time.time()
             resp = client(provider).chat.completions.create(**kwargs)
             break
         except DailyLimitError:
@@ -549,6 +552,9 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "seconds": round(time.time() - t0, 2),
+        "call_seconds": round(time.time() - t_call, 2),      # the successful call alone, no retry waits
+        "attempts": attempt + 1,
+        "served_model": getattr(resp, "model", None),        # retired Gemini names are routed to other models
         "model": model,
         "provider": provider,
     }

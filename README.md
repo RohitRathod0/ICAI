@@ -389,4 +389,4 @@ Tried and left out: a calculator, worked-example templates and a per-sub-questio
 
 The errors that remain are mostly method errors in hard questions, so the next thing to try is a bigger answer model on the hard routes only. Set `HARD_LLM_MODEL` to it: compositional, chain and wide questions then get their final answer from that model, while narrow questions, the planner, the sufficiency check and the router stay on the small one. `eval.py` records the model in the run's config, so the same questions can be rerun and compared.
 
-For the providers in `llm.py` other than Anthropic this is only a config change. For a bigger Claude model, `llm.py` also has to be changed: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.
+For the providers in `llm.py` other than Anthropic this is only a config change. Gemini also needs `ALLOW_GEMINI_ANSWER=1`: it is refused by default, and even then allowed only for answers. For a bigger Claude model, `llm.py` also has to be changed: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.
