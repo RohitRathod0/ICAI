@@ -159,8 +159,9 @@ def test_other_providers_ignore_role(monkeypatch):
                     return NS(usage=NS(prompt_tokens=1, completion_tokens=1, total_tokens=2),
                               choices=[NS(finish_reason="stop", message=NS(content="x"))])
     monkeypatch.setitem(llm._clients, "nvidia", C)
+    monkeypatch.setattr(config, "ALLOW_NVIDIA_ANSWER", True)
     monkeypatch.setattr(llm, "_pace", lambda p: None)
-    llm.chat(MSG, model="qwen/qwen4-35b-a3b", role="judge", max_tokens=1000)
+    llm.chat(MSG, model="qwen/qwen4-35b-a3b", role="answer", max_tokens=1000)
     assert seen["max_tokens"] == config.NVIDIA_MIN_MAX_TOKENS and "role" not in seen
 
 

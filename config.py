@@ -96,12 +96,14 @@ LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")
 GEMINI_BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-# Gemini is refused by llm.chat unless this is set, and then only for the answer role. Set by
-# answer_model_test.py for its own process; off everywhere else.
+# Gemini and NVIDIA models are refused by llm.chat unless their flag is set, and then only for the answer
+# role. Set by answer_model_test.py for its own process; off everywhere else.
 ALLOW_GEMINI_ANSWER = os.environ.get("ALLOW_GEMINI_ANSWER", "0") == "1"
+ALLOW_NVIDIA_ANSWER = os.environ.get("ALLOW_NVIDIA_ANSWER", "0") == "1"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 NVIDIA_BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
 NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "")
+NVIDIA_TIMEOUT_S = 600
 # Routed to NVIDIA: every "nvidia/*" model plus these (names that would otherwise go to Groq).
 NVIDIA_OTHER_MODELS = {"qwen/qwen4-35b-a3b", "z-ai/glm-5.3-flash", "moonshotai/kimi-k3.1-pro",
                        "minimaxai/minimax-m3.1-flash"}

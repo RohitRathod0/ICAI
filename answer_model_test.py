@@ -1,9 +1,9 @@
 """Compare answer models on saved Phase 5 retrieval: only the answer model changes.
 
-Each question's saved chunks (the ones Haiku was sent) and the same answer prompt go to a Gemini model,
-one call per question. Haiku judges the Gemini answers with eval.py's judges; Haiku's own answers and
+Each question's saved chunks (the ones Haiku was sent) and the same answer prompt go to another model
+(Gemini or NVIDIA), one answer per question. Haiku judges those answers with eval.py's judges; Haiku's own answers and
 scores come from the saved runs. Every answer is saved before it is judged, so a judge problem never
-costs another Gemini call, and a daily limit stops the run cleanly: run the same command again to resume.
+costs another answer call, and a daily limit stops the run cleanly: run the same command again to resume.
 
     ANSWER_PROMPT=v3 JUDGE_MODEL=claude-haiku-5-5 python answer_model_test.py answer --model gemini-helium
     ... answer_model_test.py judge  --model gemini-helium
@@ -27,7 +27,11 @@ SETS = {"phase5-haiku-k12": "eval_set.jsonl", "phase5-haiku-k12-final": "eval_se
         "phase5-haiku-k12-wide": "eval_set_wide.jsonl", "phase5-haiku-k12-wide-heldout": "eval_set_wide_heldout.jsonl"}
 OUT = config.DATA_DIR / "eval" / "runs" / "answer-model-test"
 MAX_TOKENS = 16_000          # Gemini's thinking counts as output and cannot be turned off
-MIN_GAP_S = 13.0             # start of one call to the start of the next: free tier, 5 per minute
+MIN_GAP_S = 13.0             # Gemini, start of one call to the start of the next: free tier, 5 per minute
+NO_LATEX = "\n\nWrite in plain text, no LaTeX."       # added for NVIDIA models only (Gemini's test ran without it)
+STALL_S = 300                # an NVIDIA call without a reply for this long is a stall
+MAX_TRIES = 3                # NVIDIA tries per question (at most 2 stalls)
+MAX_FAILED = 2               # questions in a row given up on: stop, the endpoint is down
 _LATEX_RE = re.compile(r"\\(?:frac|text|times|begin|left|sum)|\$\$|\\\(")
 
 
@@ -47,11 +51,15 @@ def saved() -> tuple[dict[str, dict], dict[str, dict]]:
     return items, rows
 
 
-def messages_for(question: str, chunks: list[dict]) -> list[dict]:
-    """Exactly the messages Haiku got: its source budget, and the chunks it was actually sent."""
+def slug(model: str) -> str:
+    return model.replace("/", "_")
+
+
+def messages_for(question: str, chunks: list[dict], suffix: str = "") -> list[dict]:
+    """The messages Haiku got: its source budget, and the chunks it was actually sent (+ suffix on the system prompt)."""
     user, sent = answer_mod.build_user_prompt(question, chunks, model=config.HAIKU_MODEL)
     assert len(sent) == len(chunks), "the saved sources no longer fit the budget they were sent under"
-    return [{"role": "system", "content": answer_mod.SYSTEM}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": answer_mod.SYSTEM + suffix}, {"role": "user", "content": user}]
 
 
 def finish(raw_text: str, chunks: list[dict]) -> dict:
@@ -73,33 +81,82 @@ def format_breaks(raw: str, n_sources: int, finish_reason: str | None = "stop") 
         out.append("no citations")
     if any(n < 1 or n > n_sources for n in nums):
         out.append("cites a source that does not exist")
+    if "<think>" in raw or "</think>" in raw:
+        out.append("reasoning in the answer")
     if _LATEX_RE.search(raw):
         out.append("LaTeX")
     return out
 
 
-def run_answers(model: str, qids: list[str], effort: str = config.REASONING_EFFORT) -> bool:
+def nvidia_call(messages: list[dict], model: str, effort: str, qid: str, tries: int = MAX_TRIES) -> dict | None:
+    """One answer, each failed try logged to <model>.events.jsonl. None when every try failed; a daily limit,
+    no access or a bad request is raised."""
+    stalls = 0
+    for attempt in range(1, tries + 1):
+        t0 = time.time()
+        try:
+            return {**llm.chat(messages, model=model, role="answer", reasoning_effort=effort, max_tokens=MAX_TOKENS,
+                               retries=1), "attempts": attempt}
+        except llm.DailyLimitError:
+            raise
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            stall = "timeout" in type(exc).__name__.lower() or status in (408, 504)
+            headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+            event = {"qid": qid, "time": datetime.now().isoformat(timespec="seconds"), "try": attempt, "status": status,
+                     "kind": "stall" if stall else type(exc).__name__, "seconds": round(time.time() - t0, 1),
+                     "retry_after": headers.get("retry-after"), "message": str(exc)[:300]}
+            with (OUT / f"{slug(model)}.events.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(event) + "\n")
+            print(f"{qid} try {attempt}: {event['kind']} {status} after {event['seconds']}s {event['message'][:160]}", flush=True)
+            if status in (400, 401, 402, 403, 404, 410, 422):
+                raise
+            stalls += stall
+            if attempt == tries or stalls == 2:
+                return None
+            time.sleep(min(float(event["retry_after"] or 0) or (5 if stall else 15 * attempt), 120))
+    return None
+
+
+def run_answers(model: str, qids: list[str], effort: str = config.REASONING_EFFORT,
+                tries: int = MAX_TRIES) -> bool:
     """One call per missing question, saved at once. False when it stopped early."""
     if config.ANSWER_PROMPT != "v3":
         raise SystemExit("Set ANSWER_PROMPT=v3: the saved Haiku answers used it")
     from index import load_chunks
 
-    config.ALLOW_GEMINI_ANSWER = True                   # this process only
+    nvidia = llm.provider_of(model) == "nvidia"
+    if nvidia:                                          # both flags: this process only
+        config.ALLOW_NVIDIA_ANSWER, config.NVIDIA_TIMEOUT_S = True, STALL_S
+    else:
+        config.ALLOW_GEMINI_ANSWER = True
+    failed = 0
     items, rows = saved()
     chunks = {c["chunk_id"]: c for c in load_chunks()}
     OUT.mkdir(parents=True, exist_ok=True)
-    path = OUT / f"{model}.answers.jsonl"
+    path = OUT / f"{slug(model)}.answers.jsonl"
     done = {r["qid"] for r in load_jsonl(path)}
     for q in [q for q in qids if q not in done]:
         src = [chunks[c] for c in rows[q]["sources_sent"]]
         t0 = time.time()
         try:
-            resp = llm.chat(messages_for(items[q]["question"], src), model=model, role="answer",
-                            reasoning_effort=effort, max_tokens=MAX_TOKENS)
+            if nvidia:
+                resp = nvidia_call(messages_for(items[q]["question"], src, NO_LATEX), model, effort, q, tries)
+            else:
+                resp = llm.chat(messages_for(items[q]["question"], src), model=model, role="answer",
+                                reasoning_effort=effort, max_tokens=MAX_TOKENS)
         except Exception as exc:                        # daily limit, overload, bad request: stop, resume later
             print(f"[stopped] {q}: {type(exc).__name__}: {str(exc)[:400]}")
             print(f"{len(done)} answers saved in {path.name}; run the same command to resume")
             return False
+        if resp is None:
+            failed += 1
+            print(f"{q}: no answer after every try; run again to retry it", flush=True)
+            if failed >= MAX_FAILED:
+                print(f"[stopped] {failed} questions in a row failed; {len(done)} answers saved in {path.name}")
+                return False
+            continue
+        failed = 0
         rec = {"qid": q, "time": datetime.now().isoformat(timespec="seconds"), "model": model,
                "served_model": resp["served_model"], "effort": effort, "finish_reason": resp["finish_reason"],
                "seconds": resp["call_seconds"], "attempts": resp["attempts"], "prompt_tokens": resp["prompt_tokens"],
@@ -110,8 +167,9 @@ def run_answers(model: str, qids: list[str], effort: str = config.REASONING_EFFO
         done.add(q)
         print(f"{q} {rec['served_model']} {rec['seconds']}s tries {rec['attempts']} out {rec['completion_tokens']} "
               f"{rec['finish_reason']} {format_breaks(rec['raw_answer'], len(src), rec['finish_reason']) or 'ok'}", flush=True)
-        time.sleep(max(0.0, MIN_GAP_S - (time.time() - t0)))
-    return True
+        if not nvidia:
+            time.sleep(max(0.0, MIN_GAP_S - (time.time() - t0)))
+    return all(q in done for q in qids)
 
 
 def run_judge(model: str) -> None:
@@ -122,9 +180,9 @@ def run_judge(model: str) -> None:
 
     items, _ = saved()
     chunks = {c["chunk_id"]: c for c in load_chunks()}
-    path = OUT / f"{model}.judged.jsonl"
+    path = OUT / f"{slug(model)}.judged.jsonl"
     done = {r["qid"] for r in load_jsonl(path)}
-    for a in load_jsonl(OUT / f"{model}.answers.jsonl"):
+    for a in load_jsonl(OUT / f"{slug(model)}.answers.jsonl"):
         if a["qid"] in done:
             continue
         corr = ev.judge_correctness(items[a["qid"]], a["answer"])
@@ -149,8 +207,8 @@ def mean(xs: list) -> float | None:
 
 def report(model: str) -> str:
     items, haiku = saved()
-    ans = {r["qid"]: r for r in load_jsonl(OUT / f"{model}.answers.jsonl")}
-    jud = {r["qid"]: r for r in load_jsonl(OUT / f"{model}.judged.jsonl")}
+    ans = {r["qid"]: r for r in load_jsonl(OUT / f"{slug(model)}.answers.jsonl")}
+    jud = {r["qid"]: r for r in load_jsonl(OUT / f"{slug(model)}.judged.jsonl")}
     qids = [q for q in QIDS if q in jud]
     n = lambda x: "n/a" if x is None else f"{x:.2f}"                                      # noqa: E731
     cite = lambda r: f"{r['citation_supported']}/{r['citation_pairs']}"                  # noqa: E731
@@ -182,10 +240,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=("answer", "judge", "report"))
     ap.add_argument("--model", required=True)
+    ap.add_argument("--tries", type=int, default=MAX_TRIES, help="NVIDIA tries per question (1 for a smoke test)")
     ap.add_argument("--qids", help="comma-separated subset (default: all 20)")
     args = ap.parse_args()
     if args.stage == "answer":
-        run_answers(args.model, args.qids.split(",") if args.qids else QIDS)
+        run_answers(args.model, args.qids.split(",") if args.qids else QIDS, tries=args.tries)
     elif args.stage == "judge":
         run_judge(args.model)
     else:

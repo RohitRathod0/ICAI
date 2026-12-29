@@ -15,12 +15,15 @@ CHUNK = {"level": "CA Inter", "subject": "S", "chapter": 1, "unit": None, "doc_t
 def test_gemini_refused_by_default_and_for_every_role_but_answer(monkeypatch):
     monkeypatch.setattr(llm, "client", lambda provider: pytest.fail("a call was made"))
     msg = [{"role": "user", "content": "x"}]
-    assert config.ALLOW_GEMINI_ANSWER is False
-    with pytest.raises(RuntimeError, match="Refusing Gemini"):
+    assert config.ALLOW_GEMINI_ANSWER is False and config.ALLOW_NVIDIA_ANSWER is False
+    for model in ("nvidia/x", "moonshotai/kimi-k3.1-pro"):
+        with pytest.raises(RuntimeError, match="Refusing nvidia"):
+            llm.chat(msg, model=model, role="answer")
+    with pytest.raises(RuntimeError, match="Refusing gemini"):
         llm.chat(msg, model="gemini-x", role="answer")
     monkeypatch.setattr(config, "ALLOW_GEMINI_ANSWER", True)
     for role in ("judge", "plan", None):
-        with pytest.raises(RuntimeError, match="Refusing Gemini"):
+        with pytest.raises(RuntimeError, match="Refusing gemini"):
             llm.chat(msg, model="gemini-x", role=role)
 
 
@@ -29,6 +32,8 @@ def setup(tmp_path, monkeypatch):
     import index
 
     monkeypatch.setattr(config, "ALLOW_GEMINI_ANSWER", False)          # restored after run_answers sets it
+    monkeypatch.setattr(config, "ALLOW_NVIDIA_ANSWER", False)
+    monkeypatch.setattr(config, "NVIDIA_TIMEOUT_S", 600)
     monkeypatch.setattr(config, "ANSWER_PROMPT", "v3")
     monkeypatch.setattr(amt, "OUT", tmp_path)
     monkeypatch.setattr(amt, "MIN_GAP_S", 0.0)
@@ -94,3 +99,36 @@ def test_wrong_prompt_or_judge_is_refused(setup, monkeypatch):
     monkeypatch.setattr(config, "JUDGE_MODEL", "other")
     with pytest.raises(SystemExit):
         amt.run_judge("gemini-x")
+
+
+class _Http(Exception):
+    def __init__(self, status):
+        self.status_code = status
+
+
+class APITimeoutError(Exception):
+    pass
+
+
+def test_nvidia_stalls_are_logged_retried_and_two_failed_questions_stop(setup, monkeypatch):
+    monkeypatch.setattr(amt.time, "sleep", lambda s: None)
+    ok = {"text": "Rule [1].", "served_model": "m", "finish_reason": "stop", "call_seconds": 3.0, "attempts": 1,
+          "prompt_tokens": 10, "completion_tokens": 5}
+    script, seen = [APITimeoutError(), ok, _Http(503), _Http(503), _Http(503)], []
+
+    def chat(messages, **kw):
+        seen.append((messages[0]["content"], kw["retries"]))
+        x = script.pop(0)
+        if isinstance(x, Exception):
+            raise x
+        return x
+
+    monkeypatch.setattr(llm, "chat", chat)
+    model = "moonshotai/kimi-k3.1-pro"
+    assert amt.run_answers(model, ["q04", "w01"]) is False                  # w01 unanswered
+    assert [r["qid"] for r in amt.load_jsonl(setup / "moonshotai_kimi-k3.1-pro.answers.jsonl")] == ["q04"]
+    ev = amt.load_jsonl(setup / "moonshotai_kimi-k3.1-pro.events.jsonl")
+    assert [(e["qid"], e["kind"], e["status"]) for e in ev] == [("q04", "stall", None)] + [("w01", "_Http", 503)] * 3
+    assert seen[0] == (answer_mod.SYSTEM + amt.NO_LATEX, 1) and config.NVIDIA_TIMEOUT_S == amt.STALL_S
+    script[:] = [_Http(404)]
+    assert amt.run_answers(model, ["w01"]) is False and not script          # unknown model: no retry

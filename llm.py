@@ -72,7 +72,7 @@ def client(provider: str = "groq"):
             if not config.NVIDIA_API_KEY:
                 raise RuntimeError("No NVIDIA key: set NVIDIA_API_KEY in .env")
             _clients[provider] = OpenAI(api_key=config.NVIDIA_API_KEY, base_url=config.NVIDIA_BASE_URL,
-                                        max_retries=0, timeout=600)
+                                        max_retries=0, timeout=config.NVIDIA_TIMEOUT_S)
         elif provider == "mistral":
             if not config.MISTRAL_API_KEY:
                 raise RuntimeError("No Mistral key: set MISTRAL_API_KEY in .env")
@@ -449,8 +449,10 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
     provider = provider_of(model)
     if provider == "anthropic":
         return _chat_haiku(messages, model, json_mode, reasoning_effort, role, json_schema)
-    if provider == "gemini" and not (config.ALLOW_GEMINI_ANSWER and role == "answer"):
-        raise RuntimeError(f"Refusing Gemini model {model} for role {role!r}: allowed only for answers with ALLOW_GEMINI_ANSWER=1")
+    allowed = {"gemini": config.ALLOW_GEMINI_ANSWER, "nvidia": config.ALLOW_NVIDIA_ANSWER}
+    if provider in allowed and not (allowed[provider] and role == "answer"):
+        raise RuntimeError(f"Refusing {provider} model {model} for role {role!r}: allowed only for answers "
+                           f"with ALLOW_{provider.upper()}_ANSWER=1")
     if provider == "groq":
         max_tokens = fit_max_tokens(messages, max_tokens, model)
     if provider == "nvidia" and token_floor:

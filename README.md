@@ -119,7 +119,7 @@ Environment settings:
 | `SYSTEM` | `phase5` | `baseline`, `phase4` or `phase5` |
 | `REASONING_EFFORT` | `medium` | the effort used for every LLM role |
 | `ROUTER` | `1` | Routes each question: narrow to the baseline, compositional / chain to `SYSTEM`, wide to `wide.py`. `0` sends everything to `SYSTEM`. The page's wide-mode checkbox forces the wide path either way |
-| `LLM_MODEL`, `PLANNER_MODEL`, `SUFFICIENCY_MODEL` | Groq models (`config.py`) | e.g. `nvidia/nemotron-3.5-super-vl-120b-a12b` for all three; the provider follows from the model name |
+| `LLM_MODEL`, `PLANNER_MODEL`, `SUFFICIENCY_MODEL` | Groq models (`config.py`) | e.g. `claude-haiku-5-5` for all three; the provider follows from the model name |
 | `HARD_LLM_MODEL` | same as `LLM_MODEL` | Answer model for every route except narrow (see Upgrade path) |
 | `ANSWER_PROMPT` | `v1` | Answer prompt version; the evaluation uses `v3` |
 
@@ -389,4 +389,4 @@ Tried and left out: a calculator, worked-example templates and a per-sub-questio
 
 The errors that remain are mostly method errors in hard questions, so the next thing to try is a bigger answer model on the hard routes only. Set `HARD_LLM_MODEL` to it: compositional, chain and wide questions then get their final answer from that model, while narrow questions, the planner, the sufficiency check and the router stay on the small one. `eval.py` records the model in the run's config, so the same questions can be rerun and compared.
 
-For the providers in `llm.py` other than Anthropic this is only a config change. Gemini also needs `ALLOW_GEMINI_ANSWER=1`: it is refused by default, and even then allowed only for answers. For a bigger Claude model, `llm.py` also has to be changed: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.
+For the providers in `llm.py` other than Anthropic this is only a config change. Gemini and NVIDIA models also need `ALLOW_GEMINI_ANSWER=1` or `ALLOW_NVIDIA_ANSWER=1`: they are refused by default, and even then allowed only for answers. For a bigger Claude model, `llm.py` also has to be changed: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.
