@@ -204,3 +204,15 @@ def test_bad_system_and_index_page():
 def test_subject_abbreviation_fallback():
     assert app_mod.subject_abbr("Financial Reporting") == "FR"
     assert app_mod.subject_abbr("Some New Paper") == "SNP"
+
+
+def test_sources_with_the_same_label_are_told_apart():
+    ch = {"level": "CA Final", "subject": "Indirect Tax Laws", "chapter": 2, "unit": None, "para": "4", "text": "t",
+          "doc_type": "study_material", "page_start": 1, "printed_page": None}
+    chunks = {c: {**ch, "chunk_id": c} for c in ("d#1", "d#2")} | {"e#1": {**ch, "chunk_id": "e#1", "chapter": 9}}
+    out = {"raw_answer": "First [1]. Second [2]. Third [3].", "trace": {},
+           "citations": [{"n": n, "chunk_id": c} for n, c in enumerate(("d#1", "d#2", "e#1"), 1)]}
+    res = app_mod.build_payload(out, chunks, "phase5", 1.0)
+    labels = [c["label"] for c in res["citations"]]
+    assert len(set(labels)) == 3 and labels[0].endswith("(part 1)") and labels[1].endswith("(part 2)")
+    assert "part" not in labels[2] and res["answer"] == f"First [{labels[0]}]. Second [{labels[1]}]. Third [{labels[2]}]."

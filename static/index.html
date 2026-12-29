@@ -77,7 +77,7 @@
       <button class="primary" id="ask">Ask</button>
       <label class="meta" title="Force the wide path: one concept across 3 or more standards / laws, each document read separately, then combined, with a coverage report">
         <input type="checkbox" id="wide"> Wide mode (one concept across many standards / laws)</label>
-      <span class="meta" id="status">Answers can take several minutes on the free-tier model endpoints.</span>
+      <span class="meta" id="status">Most answers take 10 to 60 seconds. The first one after a start is slower.</span>
       <span class="meta">Elapsed <span class="timer" id="timer">0:00</span></span>
     </div>
   </section>
@@ -157,6 +157,7 @@ function renderAnswer(res) {
   citations.forEach((c, idx) => { if (!byLabel.has(c.label)) byLabel.set(c.label, []); byLabel.get(c.label).push(idx); });
   const tokens = [];
   let text = res.answer || "";
+  if (res.coverage) text = text.split("\n\nCoverage: ")[0];      // shown as the Coverage table below
   // longest labels first, so one label that is a prefix of another is not split
   [...byLabel.keys()].sort((a, b) => b.length - a.length).forEach((label) => {
     text = text.split(`[${label}]`).join(`\u0000${tokens.length}\u0000`);
@@ -167,8 +168,9 @@ function renderAnswer(res) {
   $("answer").innerHTML = html;
   $("sources").innerHTML = citations.map((_, idx) => chip(idx)).join(" ") || '<span class="meta">No sources were cited.</span>';
   $("viewer").innerHTML = "";
-  $("unverified").innerHTML = (res.unverified_refs || []).map((r) =>
-    `<div class="warn">&#9888; <strong>Unverified reference:</strong> ${esc(r)} is not stated in any source the answer cites. Check it before relying on it.</div>`).join("");
+  $("unverified").innerHTML = (res.unverified_refs || []).map((r) => `<div class="warn">&#9888; ` + (/^Assumed, not in the sources/.test(r)
+    ? `<strong>Unverified assumption:</strong> ${esc(r.replace(/^Assumed, not in the sources:\s*/, ""))}. This was not found in the sources. Check it before relying on it.`
+    : `<strong>Unverified reference:</strong> ${esc(r)} is not stated in any source the answer cites. Check it before relying on it.`) + "</div>").join("");
   document.querySelectorAll(".chip").forEach((el) => el.addEventListener("click", () => toggleSnippet(+el.dataset.idx)));
 }
 function chip(idx) {
@@ -200,7 +202,7 @@ function renderTrace(tr) {
   const parts = [`<p class="meta">System: <strong>${esc(tr.system)}</strong>` +
     (tr.route ? ` <span class="tag">route: ${esc(tr.route)}</span>` : "") +
     (tr.plan_fallback ? ' <span class="tag miss">planner fallback</span>' : "") +
-    (tr.retried_truncated ? ' <span class="tag miss">answer retried with fewer sources</span>' : "") + "</p>"];
+    (tr.retried_truncated ? ' <span class="tag miss">answer was cut and asked again</span>' : "") + "</p>"];
   if (tr.concepts && tr.concepts.length) {
     parts.push("<h3>Concepts (wide)</h3><ol>" + tr.concepts.map((c) => `<li>${esc(c.query)}</li>`).join("") + "</ol>");
   }
@@ -230,9 +232,10 @@ function renderTrace(tr) {
 function describe(e) {
   switch (e.stage) {
     case "started": return `Started (${esc(e.system)})`;
+    case "routing": return "Choosing how to answer: narrow, several parts, or wide";
     case "planning": return "Planning: splitting the question into sub-questions";
     case "sub_questions": return `${e.sub_questions.length} sub-question(s): ` + e.sub_questions.map((s, i) => `<em>${i + 1}. ${esc(s.query)}</em>`).join(" &middot; ");
-    case "retrieving": return `Retrieving for sub-question ${e.sub} of ${e.of}: <em>${esc(e.query)}</em>`;
+    case "retrieving": return e.of === 1 ? `Searching the study material: <em>${esc(e.query)}</em>` : `Retrieving for sub-question ${e.sub} of ${e.of}: <em>${esc(e.query)}</em>`;
     case "sufficiency": return e.status === "checking" ? `Sufficiency check, hop ${e.hop}`
       : `Hop ${e.hop}: ${e.covered.length} covered` + (e.missing.length ? `, missing: ${e.missing.map((m) => `sub ${m.sub} (${esc(m.missing)})`).join(", ")}` : "");
     case "following_refs": return `Following references for sub-question ${e.sub}: ${esc(e.nodes.join(", "))} (+${e.added} chunks)`;
@@ -275,7 +278,7 @@ function ask() {
   timerId = setInterval(() => { $("timer").textContent = fmt((Date.now() - started) / 1000); }, 500);
 
   es = new EventSource(`/ask/stream?question=${encodeURIComponent(q)}${$("wide").checked ? "&wide=true" : ""}`);
-  ["started", "planning", "route", "sub_questions", "retrieving", "sufficiency", "following_refs", "rewriting", "answering",
+  ["started", "routing", "route", "planning", "sub_questions", "retrieving", "sufficiency", "following_refs", "rewriting", "answering",
    "breadth_retrieving", "docs_found", "mapping", "reducing"]
     .forEach((name) => es.addEventListener(name, (m) => addStep(JSON.parse(m.data), "active")));
   es.addEventListener("done", (m) => {

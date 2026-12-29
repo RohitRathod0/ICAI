@@ -122,7 +122,7 @@ def test_map_runs_three_at_a_time_in_document_order_and_survives_a_failed_call(f
     monkeypatch.setattr(llm, "chat", chat)
     docs, _, _ = wide.breadth_retrieve("Q", CONCEPTS, FakeRetriever())
     events = []
-    maps = wide.map_docs("Q", docs, progress=events.append, workers=3)
+    maps = wide.map_docs(docs, progress=events.append, workers=3)
     assert [m["doc_id"] for m in maps] == [d["doc_id"] for d in docs]
     assert state["calls"]["map"] == len(docs) and 1 < state["max_active"] <= 3
     by = {m["doc_id"]: m for m in maps}
@@ -131,11 +131,53 @@ def test_map_runs_three_at_a_time_in_document_order_and_survives_a_failed_call(f
     assert [e["done"] for e in events] == list(range(1, len(docs) + 1)) and {e["of"] for e in events} == {20}
 
 
+def test_each_map_call_asks_only_about_its_own_concept(fake_refs, monkeypatch):
+    """The whole multi-framework question must never reach the map step (it made the model call the
+    right chapter NOT RELEVANT)."""
+    users = []
+
+    def chat(messages, **kw):
+        if messages[0]["content"].startswith(REDUCE_HEAD):
+            return {"text": "x [1].", "prompt_tokens": 1, "completion_tokens": 1, "seconds": 0, "finish_reason": "stop"}
+        users.append(messages[-1]["content"])
+        return {"text": "- rule [1]", "prompt_tokens": 1, "completion_tokens": 1, "seconds": 0, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm, "chat", chat)
+    out = wide.run_wide("WHOLE QUESTION over AS, Ind AS and the Act?", CONCEPTS, FakeRetriever())
+    queries = [c["query"] for c in CONCEPTS]
+    assert len(users) >= 20 and not any("WHOLE QUESTION" in u for u in users)
+    assert all(sum(q in u.split("===")[-1] for q in queries) == 1 for u in users)
+    asked = {c["query"] for m in out["trace"]["maps"] for c in m["concepts"]}
+    assert asked == set(queries)                                               # every concept is asked about
+
+
+def test_assign_concepts_best_concept_plus_every_concept_it_leads():
+    chunks = {f"{d}#{i}": {"doc_id": d} for d in "abc" for i in range(3)}
+    docs = [{"doc_id": d} for d in "abc"]
+    by_concept = [[["a#0", "b#0"]], [["b#0", "a#1"]], [["b#1", "c#0"]], [["zz"]]]
+    chunks["zz"] = {"doc_id": "z"}                                             # found, but not kept
+    wide.assign_concepts(docs, ["q1", "q2", "q3", "q4"], by_concept, chunks)
+    assert [d["concepts"] for d in docs] == [["q1"], ["q2", "q3"], ["q3"]]
+
+
+def test_map_doc_with_two_concepts_keeps_the_relevant_one(monkeypatch):
+    def chat(messages, **kw):
+        text = "NOT RELEVANT" if '"q1"' in messages[-1]["content"] else "- rule [2]"
+        return {"text": text, "prompt_tokens": 2, "completion_tokens": 1, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm, "chat", chat)
+    ch = {"level": "CA Final", "subject": "S", "chapter": 1, "unit": None, "para": None, "text": "t", "doc_id": "a"}
+    monkeypatch.setattr(wide, "citation_tag", lambda c: "[a]")
+    m = wide.map_doc({"doc_id": "a", "chunks": [ch, ch], "concepts": ["q1", "q2"]})
+    assert m["relevant"] and m["cited"] == [2] and m["extract"] == "About q2:\n- rule [2]" and m["tokens"] == 6
+    assert m["concepts"] == [{"query": "q1", "relevant": False}, {"query": "q2", "relevant": True}]
+
+
 def test_reduce_renumbers_extract_citations_into_one_source_list(fake_refs, monkeypatch):
     chat, state = fake_chat_factory()
     monkeypatch.setattr(llm, "chat", chat)
     docs, _, _ = wide.breadth_retrieve("Q", CONCEPTS, FakeRetriever())
-    maps = wide.map_docs("Q", docs)
+    maps = wide.map_docs(docs)
     sources, blocks = wide.build_sources(docs, maps)
     relevant = [m for m in maps if m["relevant"]]
     assert len(sources) == len(relevant) == len(blocks) == 18             # 20 minus not relevant and failed
@@ -173,7 +215,8 @@ def test_router_wide_takes_the_wide_path_other_routes_do_not(fake_refs, monkeypa
         out = agent.run("Q", FakeRetriever(), routed=True)
         expect = {"narrow": "narrow", "chain": "chain"}.get(route, "compositional")   # wide w/o concepts, unknown
         assert out["trace"]["route"] == expect and state["calls"]["reduce"] == 0 and state["calls"]["answer"] == 1
-        assert state["calls"]["router"] == 1 and state["calls"]["planner"] == 1 and out["trace"]["concepts"] == []
+        assert state["calls"]["router"] == 1 and out["trace"]["concepts"] == []
+        assert state["calls"]["planner"] == (0 if route == "narrow" else 1)                # narrow: the baseline
 
 
 def test_unrouted_run_never_calls_the_router(monkeypatch):
@@ -204,7 +247,7 @@ def test_app_stream_wide_event_order_and_payload(fake_refs, monkeypatch):
         assert c.get("/health").json()["router"] is True
         evs = _events(c.get("/ask/stream", params={"question": "Related parties across all frameworks?"}).text)
     names = [e for e, _ in evs]
-    assert names == (["started", "planning", "route"] + ["breadth_retrieving"] * 3 + ["docs_found"]
+    assert names == (["started", "routing", "route"] + ["breadth_retrieving"] * 3 + ["docs_found"]
                      + ["mapping"] * 20 + ["reducing", "done"])
     assert evs[2][1]["route"] == "wide" and evs[6][1] == {**evs[6][1], "found": 24, "mapped": 20}
     res = evs[-1][1]["result"]
@@ -229,7 +272,7 @@ def test_eval_phase6_config_pins_router_and_wide_settings():
     p5, p6 = ev.run_config("phase5"), ev.run_config("phase6")
     assert p5["agent_prompts"] == p6["agent_prompts"] == "c030f29f4f"     # same PLANNER + SUFFICIENCY
     assert p6["router"] == {"prompt": p6["router"]["prompt"], "reasoning_effort": "low",
-                            "max_tokens": config.ROUTER_MAX_TOKENS} and "router" not in p5
+                            "max_tokens": config.ROUTER_MAX_TOKENS, "narrow": "baseline"} and "router" not in p5
     assert p6["wide"]["max_docs"] == config.WIDE_MAX_DOCS and "wide_prompts" in p6
     assert "wide_map" in p6["roles"] and "wide_map" not in p5["roles"] and "wide" not in p5
 
@@ -241,8 +284,8 @@ def test_wide_recall_is_scored_over_every_chunk_sent_to_the_map_step(fake_refs, 
     monkeypatch.setattr(llm, "chat", chat)
     mapped = []
     real_map = wide.map_doc
-    monkeypatch.setattr(wide, "map_doc", lambda q, doc, **kw: (mapped.extend(c["chunk_id"] for c in doc["chunks"]),
-                                                               real_map(q, doc, **kw))[1])
+    monkeypatch.setattr(wide, "map_doc", lambda doc: (mapped.extend(c["chunk_id"] for c in doc["chunks"]),
+                                                      real_map(doc))[1])
     out = wide.run_wide("Related parties across frameworks?", CONCEPTS, FakeRetriever())
     assert sorted(out["retrieved"]) == sorted(mapped) and len(mapped) > len(out["sources_sent"])
 
@@ -270,8 +313,39 @@ def _recording_chat(route_name="narrow", cut_first=False):
     return chat, calls
 
 
-@pytest.mark.parametrize("route_name", ["narrow", "compositional", "chain"])
-def test_non_wide_routes_make_exactly_the_phase5_calls(fake_refs, monkeypatch, route_name):
+def test_narrow_route_makes_exactly_the_baseline_answer_call(fake_refs, monkeypatch):
+    import answer as answer_mod
+
+    chat, base_calls = _recording_chat()
+    monkeypatch.setattr(llm, "chat", chat)
+    r = FakeRetriever()
+    chunks = r.retrieve("Related parties?", None, config.FINAL_K)
+    base = answer_mod.generate("Related parties?", chunks)
+    chat, calls = _recording_chat("narrow")
+    monkeypatch.setattr(llm, "chat", chat)
+    events = []
+    out = agent.run("Related parties?", r, loop=True, routed=True, progress=events.append)
+    assert calls[0]["system"].startswith(ROUTER_HEAD) and calls[1:] == base_calls and len(base_calls) == 1
+    assert out["retrieved"] == [c["chunk_id"] for c in chunks] and out["answer"] == base["answer"]
+    assert out["tokens"] == 5 + 5 and out["trace"]["route"] == "narrow" and "plan" not in out["trace"]
+    assert [e["stage"] for e in events] == ["routing", "route", "retrieving", "answering"]
+
+
+def test_hard_model_answers_every_route_but_narrow(fake_refs, monkeypatch):
+    monkeypatch.setattr(config, "HARD_LLM_MODEL", "big-model")
+    for route, big in (("narrow", False), ("chain", True)):
+        chat, calls = _recording_chat(route)
+        monkeypatch.setattr(llm, "chat", chat)
+        agent.run("Q", FakeRetriever(), loop=True, routed=True)
+        assert (calls[-1]["model"] == "big-model") is big and not any(c["model"] == "big-model" for c in calls[:-1])
+    chat, calls = _recording_chat()
+    monkeypatch.setattr(llm, "chat", chat)
+    wide.run_wide("Q", CONCEPTS, FakeRetriever())
+    assert calls[-1]["system"].startswith(REDUCE_HEAD) and calls[-1]["model"] == "big-model"
+
+
+@pytest.mark.parametrize("route_name", ["compositional", "chain"])
+def test_compositional_and_chain_routes_make_exactly_the_phase5_calls(fake_refs, monkeypatch, route_name):
     chat, p5_calls = _recording_chat(route_name)
     monkeypatch.setattr(llm, "chat", chat)
     p5 = agent.run("Related parties?", FakeRetriever(), loop=True)
@@ -329,11 +403,11 @@ def test_app_wide_checkbox_forces_wide_on_phase5_without_router(fake_refs, monke
     assert evs[-1][0] == "done" and evs[-1][1]["result"]["coverage"] is not None
 
 
-def test_app_router_is_off_by_default(monkeypatch):
+def test_app_router_is_on_by_default(monkeypatch):
     import importlib
     monkeypatch.delenv("ROUTER", raising=False)
-    assert importlib.reload(config).APP_ROUTER is False
-    monkeypatch.setenv("ROUTER", "1")
     assert importlib.reload(config).APP_ROUTER is True
+    monkeypatch.setenv("ROUTER", "0")
+    assert importlib.reload(config).APP_ROUTER is False
     monkeypatch.delenv("ROUTER")
     importlib.reload(config)

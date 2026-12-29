@@ -155,6 +155,8 @@ ANSWER_PROMPT = os.environ.get("ANSWER_PROMPT", "v1")
 # Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
 # Gemini, everything else Groq. eval.py records provider + model for every role per run.
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")                 # answer
+# answer model of the agent and wide paths (everything but the baseline / narrow route), for a bigger model there
+HARD_LLM_MODEL = os.environ.get("HARD_LLM_MODEL") or LLM_MODEL
 PLANNER_MODEL = os.environ.get("PLANNER_MODEL", "allam-2-7b")                  # Phase 4/5 planner
 SUFFICIENCY_MODEL = os.environ.get("SUFFICIENCY_MODEL", "qwen/qwen3.8-27b")     # Phase 5 check
 JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "openai/gpt-oss-20b")              # Groq, fixed for all runs
@@ -169,7 +171,8 @@ APP_SYSTEM = os.environ.get("SYSTEM", "phase5")       # baseline | phase4 | phas
 APP_SNIPPET_CHARS = 600                               # source text shown when a citation chip opens
 ROUTER_REASONING_EFFORT = "low"     # route(): one small JSON {route, concepts}
 ROUTER_MAX_TOKENS = 4000            # below the NVIDIA floor on purpose; a cut reply retries once with it
-APP_ROUTER = os.environ.get("ROUTER", "0") == "1"     # app: route questions; "wide" ones take wide.py
+# app: route each question: narrow -> baseline, compositional / chain -> SYSTEM, wide -> wide.py. ROUTER=0: always SYSTEM.
+APP_ROUTER = os.environ.get("ROUTER", "1") == "1"
 
 # --- Wide questions (wide.py) ----------------------------------------------
 WIDE_MAX_DOCS = 20              # documents kept after breadth retrieval

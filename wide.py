@@ -9,8 +9,10 @@ k = 12 path can carry, so it gets its own path (agent.run(..., routed=True) when
      standards, Act sections, Rules) plus a hybrid search. All ranked lists are fused (RRF), the
      chunks are grouped by document, and the top WIDE_MAX_DOCS documents keep their best
      WIDE_CHUNKS_PER_DOC chunks.
-  2. Map: one LLM call per document turns its chunks into a short extract that cites them
-     ([n] = that document's chunk n), or says NOT RELEVANT. Calls run WIDE_MAP_CONCURRENCY at a time.
+  2. Map: each document is asked about its own concept only (assign_concepts), never the whole
+     multi-framework question: a chapter on AS 12 looks irrelevant to a question about five laws.
+     Each call turns the document's chunks into a short extract that cites them ([n] = that
+     document's chunk n), or says NOT RELEVANT. WIDE_MAP_CONCURRENCY documents at a time.
   3. Reduce: one LLM call writes the answer from the extracts. Each extract's citations are
      renumbered into one source list, so the answer's [n] resolve like any other answer.
   4. Coverage: documents used (cited in the answer) and documents found but not used, with the
@@ -34,12 +36,12 @@ HYBRID_K = 20                 # hybrid hits per concept
 MAP_CHUNK_CHARS = 6000
 NOT_RELEVANT = "NOT RELEVANT"
 
-MAP = """You read excerpts from ONE document of the ICAI CA study material and extract only what answers the question.
+MAP = """You read excerpts from ONE document of the ICAI CA study material and report what this document says about ONE topic.
 Rules:
-- Use only these excerpts. Write at most 6 short bullet points of rules, conditions, definitions, treatments or figures that the question needs.
+- Use only these excerpts. Write at most 6 short bullet points: the definitions, recognition or measurement rules, conditions, exceptions, disclosures, procedures and figures the excerpts give on the topic. Put the main rules first.
 - End every bullet with the excerpt number(s) it comes from, like [1] or [2][3].
-- Name the standard, Act, section or rule as the excerpt names it.
-- If the excerpts contain nothing that helps answer the question, reply exactly: NOT RELEVANT"""
+- Name the standard, Act, section or rule as the excerpt names it, also when it is not the one the topic names.
+- Reply exactly NOT RELEVANT only if the excerpts say nothing about the topic. If they cover part of it, report that part."""
 
 REDUCE = """You answer a question that spans many ICAI CA study-material documents, using ONLY the document extracts provided.
 Rules:
@@ -81,17 +83,19 @@ def breadth_retrieve(question: str, concepts: list[dict], retriever, max_docs: i
 
     emit = progress or (lambda e: None)
     index = refs.load_index()
-    lists, ctrace = [], []
+    lists, by_concept, ctrace = [], [], []
     for i, c in enumerate(concepts, 1):
         q = c["query"]
         emit({"stage": "breadth_retrieving", "concept": i, "of": len(concepts), "query": q})
         hits = [h["chunk_id"] for h in retriever.retrieve(q, None, HYBRID_K)]
         lists.append(hits)
+        by_concept.append([hits])
         nodes = nodes_for(q, index)
         for n in nodes:
             ids = refs.expand(n)[:NODE_CAP]
             if ids:
                 lists.append([h["chunk_id"] for h in retriever.rerank(q, ids)])
+                by_concept[-1].append(lists[-1])
         ctrace.append({"query": q, "nodes": nodes, "hybrid_hits": len(hits)})
 
     score: dict[str, float] = defaultdict(float)
@@ -105,35 +109,67 @@ def breadth_retrieve(question: str, concepts: list[dict], retriever, max_docs: i
     found = sorted(by_doc, key=lambda d: -doc_score[d])
     top = [{"doc_id": d, "score": round(doc_score[d], 5),
             "chunks": [retriever.chunks[c] for c in by_doc[d][:per_doc]]} for d in found[:max_docs]]
+    assign_concepts(top, [c["query"] for c in concepts], by_concept, retriever.chunks)
     return top, found, {"concepts": ctrace, "docs_found": len(found), "docs_mapped": len(top)}
 
 
+def assign_concepts(docs: list[dict], queries: list[str], by_concept: list[list[list[str]]], chunks: dict) -> None:
+    """Set doc["concepts"], the concept queries each document is asked about in the map step: the one it
+    ranks highest for, plus every concept for which it is the best document kept."""
+    per_concept = []
+    for ranked_lists in by_concept:
+        chunk_score: dict[str, float] = defaultdict(float)
+        for ranked in ranked_lists:
+            for r, cid in enumerate(ranked):
+                chunk_score[cid] += 1.0 / (RRF_K + r + 1)
+        doc_chunks: dict[str, list[float]] = defaultdict(list)
+        for cid, s in chunk_score.items():
+            doc_chunks[chunks[cid]["doc_id"]].append(s)
+        per_concept.append({d: sum(sorted(s, reverse=True)[:2]) for d, s in doc_chunks.items()})
+    for d in docs:
+        scores = [pc.get(d["doc_id"], 0.0) for pc in per_concept]
+        own = scores.index(max(scores))
+        best_for = {i for i, pc in enumerate(per_concept)
+                    if scores[i] and scores[i] == max(pc.get(x["doc_id"], 0.0) for x in docs)}
+        d["concepts"] = [queries[i] for i in sorted({own} | best_for)]
+
+
 # ---------------------------------------------------------------- map
-def _map_prompt(question: str, chunks: list[dict]) -> str:
+def _map_prompt(concept: str, chunks: list[dict]) -> str:
     parts = [f"[{i}] {citation_tag(c)}\n{c['text'][:MAP_CHUNK_CHARS]}" for i, c in enumerate(chunks, 1)]
-    return "Excerpts:\n\n" + "\n\n---\n\n".join(parts) + f"\n\n===\n\nQuestion: {question}"
+    return "Excerpts:\n\n" + "\n\n---\n\n".join(parts) + f'\n\n===\n\nWhat does this document say about "{concept}"?'
 
 
-def map_doc(question: str, doc: dict) -> dict:
+def map_doc(doc: dict) -> dict:
+    """One call per concept the document is assigned (nearly always one), merged into one result."""
+    parts = [_map_concept(c, doc) for c in doc["concepts"]]
+    kept = [p for p in parts if p["relevant"]]
+    return {"doc_id": doc["doc_id"], "extract": "\n".join(f"About {p['concept']}:\n{p['extract']}" for p in kept),
+            "relevant": bool(kept), "cited": sorted({n for p in kept for n in p["cited"]}),
+            "tokens": sum(p["tokens"] for p in parts), "truncated": any(p["truncated"] for p in parts),
+            "concepts": [{"query": p["concept"], "relevant": p["relevant"]} for p in parts]}
+
+
+def _map_concept(concept: str, doc: dict) -> dict:
     resp = llm.chat([{"role": "system", "content": MAP},
-                     {"role": "user", "content": _map_prompt(question, doc["chunks"])}],
+                     {"role": "user", "content": _map_prompt(concept, doc["chunks"])}],
                     model=config.WIDE_MAP_MODEL, max_tokens=1500, role="map")
     text = normalize_citation_marks((resp.get("text") or "").strip())
     relevant = bool(text) and not text.upper().startswith(NOT_RELEVANT)
     cited = sorted({int(n) for n in re.findall(r"\[(\d{1,2})\]", text) if 1 <= int(n) <= len(doc["chunks"])})
-    return {"doc_id": doc["doc_id"], "extract": text if relevant else "", "relevant": relevant, "cited": cited,
+    return {"concept": concept, "extract": text if relevant else "", "relevant": relevant, "cited": cited,
             "tokens": resp.get("prompt_tokens", 0) + resp.get("completion_tokens", 0),
             "truncated": resp.get("finish_reason") == "length" or bool(resp.get("truncated"))}
 
 
-def map_docs(question: str, docs: list[dict], progress=None,
+def map_docs(docs: list[dict], progress=None,
              workers: int = config.WIDE_MAP_CONCURRENCY) -> list[dict]:
-    """One map call per document, `workers` at a time; results in the documents' order.
+    """Map every document, `workers` at a time; results in the documents' order.
     A failed call marks its document as failed instead of stopping the question."""
     emit = progress or (lambda e: None)
     out: dict[int, dict] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(map_doc, question, d): i for i, d in enumerate(docs)}
+        futs = {pool.submit(map_doc, d): i for i, d in enumerate(docs)}
         for done, fut in enumerate(as_completed(futs), 1):
             i = futs[fut]
             try:
@@ -178,7 +214,7 @@ def reduce(question: str, docs: list[dict], maps: list[dict]) -> dict:
     def call(bl):
         user = "Document extracts:\n\n" + "\n\n---\n\n".join(bl) + f"\n\n===\n\nQuestion: {question}"
         return llm.chat([{"role": "system", "content": REDUCE}, {"role": "user", "content": user}],
-                        model=config.LLM_MODEL, role="reduce")
+                        model=config.HARD_LLM_MODEL, role="reduce")
 
     resp, retried = call(blocks), False
     if resp.get("finish_reason") == "length" and len(blocks) > 1:
@@ -237,7 +273,7 @@ def run_wide(question: str, concepts: list[dict], retriever, answer: bool = True
         return {"question": question, "answer": None, "raw_answer": None, "sources_sent": None,
                 "retrieved": retrieved, "trace": trace, "tokens": 0, "seconds": round(time.time() - t0, 2)}
 
-    maps = map_docs(question, docs, progress=emit)
+    maps = map_docs(docs, progress=emit)
     emit({"stage": "reducing", "n_extracts": sum(m["relevant"] for m in maps)})
     red = reduce(question, docs, maps)
     sources = red["sources"]

@@ -300,18 +300,18 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     """answer=False stops after retrieval (planner/sufficiency calls only): for cheap recall runs.
     loop=True adds the Phase 5 sufficiency loop after the Phase 4 retrieval.
     progress(event: dict), if given, is called at each stage (the app's live progress stream).
-    routed=True asks the router first (its own call): a "wide" question takes wide.run_wide, every
-    other route the unchanged path below (same plan(), loop and answer step as Phase 5).
+    routed=True asks the router first (its own call): a "wide" question takes wide.run_wide, a "narrow"
+    one the baseline (one search, one answer), every other route the unchanged path below (same plan(),
+    loop and answer step as Phase 5).
     wide=True (manual override) always takes the wide path; the router call only supplies concepts."""
     from retrieve import Retriever
 
     emit = progress or _no_progress
     retriever = retriever or Retriever(("study",))
     t0 = time.time()
-    emit({"stage": "planning"})
-    catalog = subject_catalog(retriever.chunks)
     routing = None
     if routed or wide:
+        emit({"stage": "routing"})
         routing = route(question, force_wide=wide)
         emit({"stage": "route", "route": routing["route"], "concepts": routing["concepts"],
               "forced": routing.get("forced", False)})
@@ -324,6 +324,10 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
             out["tokens"] += route_tokens
             out["seconds"] = round(time.time() - t0, 2)
             return out
+        if routing["route"] == "narrow":
+            return _run_narrow(question, retriever, k, answer, routing, emit, t0)
+    emit({"stage": "planning"})
+    catalog = subject_catalog(retriever.chunks)
     subs, plan_resp = plan(question, catalog)
     emit({"stage": "sub_questions", "sub_questions": subs, "plan_fallback": plan_resp["fallback"]})
     base_trace: dict = {}
@@ -355,7 +359,7 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace,
                 "tokens": route_tokens + plan_tokens + loop_tokens, "seconds": round(time.time() - t0, 2)}
     emit({"stage": "answering", "n_sources": len(chunks)})
-    out = generate(question, chunks, retriever=retriever, checklist=[s["query"] for s in subs])
+    out = generate(question, chunks, model=config.HARD_LLM_MODEL, retriever=retriever, checklist=[s["query"] for s in subs])
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
@@ -367,6 +371,29 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
         "tokens": route_tokens + plan_tokens + loop_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
         "seconds": round(time.time() - t0, 2),
     })
+    return out
+
+
+def _run_narrow(question: str, retriever, k: int, answer: bool, routing: dict, emit, t0: float) -> dict:
+    """The baseline for a question routed "narrow": its search and answer call, plus the router's trace and tokens."""
+    emit({"stage": "retrieving", "sub": 1, "of": 1, "query": question})
+    rtrace: dict = {}
+    chunks = retriever.retrieve(question, None, k, rtrace)
+    trace = {"retrieval": rtrace, **_route_trace(routing)}
+    tokens = trace["route_tokens"]
+    if not answer:
+        return {"question": question, "answer": None, "raw_answer": None, "sources_sent": None,
+                "retrieved": [c["chunk_id"] for c in chunks], "trace": trace, "tokens": tokens,
+                "seconds": round(time.time() - t0, 2)}
+    emit({"stage": "answering", "n_sources": len(chunks)})
+    out = generate(question, chunks, retriever=retriever)
+    out.update({"question": question, "retrieved": [c["chunk_id"] for c in chunks],
+                "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
+                          "retried_truncated": out["retried_truncated"],
+                          "answer_truncated": out.get("answer_truncated", False),
+                          "ungrounded_refs": out["ungrounded_refs"]},
+                "tokens": tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
+                "seconds": round(time.time() - t0, 2)})
     return out
 
 

@@ -16,7 +16,12 @@ Single-shot hybrid RAG (retrieve once with the whole question, answer once) hand
 
 ```mermaid
 flowchart TD
-    Q[Question] --> P[Planner LLM<br/>1-4 sub-questions<br/>+ level / subject / framework filters]
+    Q[Question] --> RT{Router LLM}
+    RT -- narrow --> N[One hybrid search<br/>top 12 chunks]
+    N --> A
+    RT -- wide --> WD[wide.py: breadth search,<br/>each chapter asked about its own concept,<br/>extracts combined into one answer]
+    WD --> C
+    RT -- compositional / chain --> P[Planner LLM<br/>1-4 sub-questions<br/>+ level / subject / framework filters]
     P --> R1[Hybrid retrieval per sub-question]
     subgraph Retrieval [Hybrid retrieval, local GPU]
         B[BM25<br/>pipe-free text] --> F[RRF fusion]
@@ -44,7 +49,7 @@ flowchart TD
 | 4. Decomposition agent | `agent.py` | Planner with filters, retrieval per sub-question, merge |
 | 5. Reference graph + sufficiency loop | `refs.py`, `agent.py` | At most 3 hops: follow cited sections and standards, else rewrite the query |
 | 6. Citations, grounding, app | `answer.py`, `app.py`, `static/index.html` | Unverified-reference check, FastAPI with live progress (SSE), single-page UI |
-| Wide questions | `agent.py` (router), `wide.py` | A separate router call (route + concepts only) classifies each question as narrow / compositional / chain / wide; non-wide routes run the unchanged Phase 5 path, wide ones (the same concept across 3 or more frameworks / laws / standards) take breadth retrieval over the top 20 documents, a map call per document (3 at a time), a reduce call, and a coverage report. The page's wide-mode checkbox forces this path |
+| Router and wide questions | `agent.py` (router), `wide.py` | A small router call labels each question. Narrow questions take the Phase 2 baseline, compositional and chain questions Phase 5, wide ones (the same concept across 3 or more frameworks, laws or standards) a map-reduce path: find documents for every concept, ask each document only about its own concept, combine the extracts, and report which documents were used |
 
 ## Corpus
 
@@ -92,7 +97,15 @@ GEMINI_API_KEY=...       # optional
 .venv/Scripts/python refs.py            # reference graph: data/refs.jsonl, data/refs_index.json
 ```
 
-**4. Run the app.**
+**4. Run the app.** These settings in `.env` are the ones the evaluation used. The code's own defaults are free Groq models, which were not evaluated here:
+
+```
+LLM_MODEL=claude-haiku-5-5
+PLANNER_MODEL=claude-haiku-5-5
+SUFFICIENCY_MODEL=claude-haiku-5-5
+ANSWER_PROMPT=v3
+HAIKU_SPEND_CAP_USD=5      # total over the life of data/haiku_spend.json; calls stop when it is reached (default 2)
+```
 
 ```bash
 .venv/Scripts/python -m uvicorn app:app --port 8000
@@ -105,13 +118,15 @@ Environment settings:
 | --- | --- | --- |
 | `SYSTEM` | `phase5` | `baseline`, `phase4` or `phase5` |
 | `REASONING_EFFORT` | `medium` | the effort used for every LLM role |
-| `ROUTER` | `0` | `1` turns the router on (`SYSTEM=phase5` + router = eval system `phase6`); it stays off unless the router pass and the phase6 regression check pass. The wide-mode checkbox works either way |
+| `ROUTER` | `1` | Routes each question: narrow to the baseline, compositional / chain to `SYSTEM`, wide to `wide.py`. `0` sends everything to `SYSTEM`. The page's wide-mode checkbox forces the wide path either way |
 | `LLM_MODEL`, `PLANNER_MODEL`, `SUFFICIENCY_MODEL` | Groq models (`config.py`) | e.g. `nvidia/nemotron-3.5-super-vl-120b-a12b` for all three; the provider follows from the model name |
+| `HARD_LLM_MODEL` | same as `LLM_MODEL` | Answer model for every route except narrow (see Upgrade path) |
+| `ANSWER_PROMPT` | `v1` | Answer prompt version; the evaluation uses `v3` |
 
 API:
 
-- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, chunk_id, snippet}], unverified_refs, trace, seconds}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`.
-- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `planning`, `route`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error`. A wide question streams `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and its payload carries `coverage`: the documents used and those found but not used, with the reason.
+- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, chunk_id, snippet}], unverified_refs, trace, seconds}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`; two sources with the same label get `(part 1)`, `(part 2)`.
+- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `routing`, `route`, `planning`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error`. A wide question streams `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and its payload carries `coverage`: the documents used and those found but not used, with the reason.
 - `GET /health`.
 
 The retrieval models load once at startup. Questions run one at a time, because they share the GPU.
@@ -137,7 +152,28 @@ Runs: baseline: `baseline-haiku-k12` (50/50); phase4: `phase4-haiku-k12` (50/50)
 
 Models: answer: `claude-haiku-5-5`; judge: `claude-haiku-5-5`; planner: `claude-haiku-5-5`; sufficiency: `claude-haiku-5-5`. Reasoning effort `medium`.
 
-Every system gets the same budget of 12 chunks per question. Recall is chapter level at k = 12 (a gold document counts as found when a chunk from its chapter/unit is retrieved). Correctness is judged 0 / 0.5 / 1 against the official answer; citation precision is the share of (claim, cited source) pairs the judge finds supported. Phase 4 is derived from Phase 5's pre-loop retrieval (same plan), so it has recall only.
+Baseline, Phase 4 and Phase 5 get the same budget of 12 chunks per question; only the wide path (Phase 6) reads more, up to 60. Recall is chapter level at k = 12 (a gold document counts as found when a chunk from its chapter/unit is retrieved). Correctness is judged 0 / 0.5 / 1 against the official answer; citation precision is the share of (claim, cited source) pairs the judge finds supported. Phase 4 is derived from Phase 5's pre-loop retrieval (same plan), so it has recall only.
+
+### Baseline vs Phase 5 vs routed
+
+The routed system sends each question where the router says: narrow to the baseline, compositional and chain to Phase 5, wide to Phase 6 (after the map fix). It is put together from the saved rows of those runs. **This rule was chosen after seeing the results**, and the map fix was made after seeing how all 8 wide questions failed, so the routed numbers are a fit to this eval set, not a clean test.
+
+Over all 69 questions the routed system scores +0.004 against Phase 5 and +0.038 against the baseline. The narrow route changes no score, it only saves time and cost; the whole difference to Phase 5 comes from the wide questions.
+
+| Questions | System | Correctness | Recall | All gold found | Citation precision | Seconds per q | USD per q (with judging) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Inter (50) | Baseline | 0.630 | 0.82 | 0.66 | 0.77 | 10 | 0.0033 |
+| Inter (50) | Phase 5 | 0.700 | 0.88 | 0.76 | 0.80 | 26 | 0.0058 |
+| Inter (50) | Routed | 0.700 | 0.88 | 0.76 | 0.80 | 24 | 0.0056 |
+| Final (11) | Baseline | 0.909 | 1.00 | 1.00 | 0.58 | 14 | 0.0028 |
+| Final (11) | Phase 5 | 0.773 | 1.00 | 1.00 | 0.67 | 28 | 0.0052 |
+| Final (11) | Routed | 0.773 | 1.00 | 1.00 | 0.67 | 28 | 0.0052 |
+| Wide (8) | Baseline | 0.586 | 0.90 | 0.62 | 0.85 | 27 | 0.0055 |
+| Wide (8) | Phase 5 | 0.622 | 0.89 | 0.62 | 0.90 | 44 | 0.0081 |
+| Wide (8) | Routed | 0.660 | 1.00 | 1.00 | 0.88 | 52 | 0.0185 |
+| **All (69)** | Baseline | 0.669 | 0.86 | 0.71 | 0.77 | 12 | 0.0035 |
+| **All (69)** | Phase 5 | 0.703 | 0.90 | 0.78 | 0.81 | 28 | 0.0060 |
+| **All (69)** | Routed | 0.707 | 0.91 | 0.83 | 0.81 | 28 | 0.0070 |
 
 ### How to read this
 
@@ -261,37 +297,39 @@ Recall is over every chunk the system scored: the 12 sent to the answer step for
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Baseline (hybrid, single shot) `baseline-haiku-k12-wide` | 12 | 0.84 | 0.40 | 18/22 | 0.60 | 0.87 | 24 |
 | Phase 5 (+ refs / sufficiency loop) `phase5-haiku-k12-wide` | 12 | 0.89 | 0.60 | 19/22 | 0.70 | 0.97 | 43 |
-| Phase 6 (router + wide map-reduce) `phase6-haiku-k12-wide` (routes: w01 wide, w02 wide, w03 wide, w04 wide, w05 wide) | 51 | 1.00 | 1.00 | 22/22 | 0.52 | 0.87 | 38 |
+| Phase 6 (wide map-reduce), before the map fix `phase6-haiku-k12-wide` (routes: w01 wide, w02 wide, w03 wide, w04 wide, w05 wide) | 51 | 1.00 | 1.00 | 22/22 | 0.52 | 0.87 | 38 |
+| Phase 6, after the map fix (dev) `phase6-haiku-k12-wide-mapfix` (routes: w01 wide, w02 wide, w03 wide, w04 wide, w05 wide) | 50 | 1.00 | 1.00 | 22/22 | 0.62 | 0.89 | 47 |
 
 Per question (gold slots found, slot-averaged correctness):
 
-| Question | Baseline (hybrid, single shot) | Phase 5 (+ refs / sufficiency loop) | Phase 6 (router + wide map-reduce) |
-| --- | --- | --- | --- |
-| w01 | 4/6 slots, correct 0.50 | 4/6 slots, correct 0.33 | 6/6 slots, correct 0.42 |
-| w02 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.33 |
-| w03 | 3/4 slots, correct 0.50 | 4/4 slots, correct 1.00 | 4/4 slots, correct 0.75 |
-| w04 | 4/5 slots, correct 0.60 | 4/5 slots, correct 0.60 | 5/5 slots, correct 0.70 |
-| w05 | 4/4 slots, correct 0.75 | 4/4 slots, correct 0.88 | 4/4 slots, correct 0.38 |
+| Question | Baseline (hybrid, single shot) | Phase 5 (+ refs / sufficiency loop) | Phase 6 (wide map-reduce), before the map fix | Phase 6, after the map fix (dev) |
+| --- | --- | --- | --- | --- |
+| w01 | 4/6 slots, correct 0.50 | 4/6 slots, correct 0.33 | 6/6 slots, correct 0.42 | 6/6 slots, correct 0.67 |
+| w02 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.33 | 3/3 slots, correct 0.50 |
+| w03 | 3/4 slots, correct 0.50 | 4/4 slots, correct 1.00 | 4/4 slots, correct 0.75 | 4/4 slots, correct 0.50 |
+| w04 | 4/5 slots, correct 0.60 | 4/5 slots, correct 0.60 | 5/5 slots, correct 0.70 | 5/5 slots, correct 0.70 |
+| w05 | 4/4 slots, correct 0.75 | 4/4 slots, correct 0.88 | 4/4 slots, correct 0.38 | 4/4 slots, correct 0.75 |
 
 ### Wide questions, held out (3)
 
-Written after the router prompt was fixed and not used for tuning. Their keys were not reviewed by a person.
+Written after the router prompt was fixed. Their keys were not reviewed by a person. **The clean test result is the row before the map fix.** The fix was made after seeing these questions fail, so the row after it is a development result.
 
 | System | Chunks scored per q | Recall | All gold found | Slots covered | Correctness (slot avg) | Citation precision | Seconds per q |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Baseline (hybrid, single shot) `baseline-haiku-k12-wide-heldout` | 12 | 1.00 | 1.00 | 9/9 | 0.56 | 0.82 | 32 |
 | Phase 5 (+ refs / sufficiency loop) `phase5-haiku-k12-wide-heldout` | 12 | 0.89 | 0.67 | 8/9 | 0.50 | 0.81 | 47 |
-| Phase 6 (router + wide map-reduce) `phase6-haiku-k12-wide-heldout` (routes: h01 wide, h02 wide, h03 wide) | 47 | 1.00 | 1.00 | 9/9 | 0.50 | 0.85 | 52 |
+| Phase 6 (wide map-reduce), before the map fix `phase6-haiku-k12-wide-heldout` (routes: h01 wide, h02 wide, h03 wide) | 47 | 1.00 | 1.00 | 9/9 | 0.50 | 0.85 | 52 |
+| Phase 6, after the map fix (dev) `phase6-haiku-k12-wide-heldout-mapfix` (routes: h01 wide, h02 wide, h03 wide) | 47 | 1.00 | 1.00 | 9/9 | 0.72 | 0.87 | 60 |
 
 Per question (gold slots found, slot-averaged correctness):
 
-| Question | Baseline (hybrid, single shot) | Phase 5 (+ refs / sufficiency loop) | Phase 6 (router + wide map-reduce) |
-| --- | --- | --- | --- |
-| h01 | 3/3 slots, correct 0.50 | 3/3 slots, correct 0.50 | 3/3 slots, correct 0.33 |
-| h02 | 3/3 slots, correct 0.50 | 2/3 slots, correct 0.33 | 3/3 slots, correct 0.50 |
-| h03 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.67 |
+| Question | Baseline (hybrid, single shot) | Phase 5 (+ refs / sufficiency loop) | Phase 6 (wide map-reduce), before the map fix | Phase 6, after the map fix (dev) |
+| --- | --- | --- | --- | --- |
+| h01 | 3/3 slots, correct 0.50 | 3/3 slots, correct 0.50 | 3/3 slots, correct 0.33 | 3/3 slots, correct 0.67 |
+| h02 | 3/3 slots, correct 0.50 | 2/3 slots, correct 0.33 | 3/3 slots, correct 0.50 | 3/3 slots, correct 0.67 |
+| h03 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.67 | 3/3 slots, correct 0.83 |
 
-Over all 31 wide slots, the Phase 6 map step marked the right chapter "NOT RELEVANT" for 12. Those slots score 0.17 on average, the other 19 score 0.74. So the wide path finds the chapters but drops part of them before the answer is written. The likely cause is the map prompt: it shows one document with the whole multi-framework question. This is not fixed yet.
+**The map fix.** Before it, every map call saw one chapter and the whole multi-framework question, and marked the right chapter "NOT RELEVANT" for 12 of 31 slots. Those slots scored 0.17 on average, the other 19 scored 0.74. Now each call asks only what the chapter says about its own concept. After it, 1 of 31 slots are lost that way, and the average over all slots went from 0.52 to 0.66.
 
 ### CA Final (11 questions, k = 12)
 
@@ -338,7 +376,17 @@ Tried and left out: a calculator, worked-example templates and a per-sub-questio
 
 - **Income-tax Act 2025 vs 1961.** The CA Inter Income-tax study material follows the Income-tax Act, 2025 (new section numbers, "tax year"). Every Suggested Answer and MTP (May 24 to May 26) follows the Income-tax Act, 1961. The 3 eval questions affected (q01, q09, q27) are tagged `act_mismatch`, and every metric is reported with and without them. The material has no old-to-new crosswalk: there are only 6 inline mentions, covering 5 sections, so none is built.
 - **Two truncated source PDFs.** `FR Ch 13 Unit 2` and `FM Ch 9 Unit 3` are one-page PDFs whose other pages were removed from the file; OCR cannot recover them. Download them again from the ICAI BoS site.
-- **Latency.** On Claude Haiku 5.5 a Phase 5 question takes about 26 seconds, against 10 for the baseline. On NVIDIA's free endpoint it took about 6 minutes, because the reasoning models there think for thousands of tokens before each short JSON reply. The app streams progress so the page is never blank.
-- **Wide questions (one concept across many chapters).** The router recognises them (8 of 8, with none of the other 61 questions sent there), and the map-reduce path in `wide.py` finds every gold chapter. Its answers are still not better than Phase 5's: the map step marks many of the right chapters "NOT RELEVANT", so their content never reaches the answer (see Evaluation). The router therefore stays off by default. The router prompt's definition of "wide" was revised once after an earlier pass; the 3 held-out questions were written after that.
+- **Method errors by the small model.** Claude Haiku 5.5 mostly gets its sums right but picks the wrong step or figure in long problems: correctness on numerical questions is 0.62 with Phase 5 and 0.44 with the baseline. A calculator does not fix this (see "What we tried").
+- **The judge is the same small model.** Haiku grades Haiku's answers, so the scores can be too kind or too harsh. Treat them as a comparison between systems, not as exam marks.
+- **One run per system, small sets.** 50 CA Inter questions, 11 CA Final and 8 wide. Small differences are noise. The lead of the routed system over Phase 5 is far below what one more run could change.
+- **CA Final.** The baseline scored higher than Phase 5 there (0.91 against 0.77 on 11 questions). Both found every gold chapter, so the extra retrieval had nothing to add. The router does not catch this: it sent all 11 to Phase 5.
 - **Multi-hop recall.** Phase 5 does not beat the baseline here (0.64 against 0.68 on 7 questions), and no system finds all documents for most questions that need 3 or more.
-- **Small eval set.** 50 CA Inter questions, 11 CA Final and 8 wide. One run per system, so small differences are noise. The AS vs Ind AS separation is only touched by the wide questions.
+- **Wide answers vary.** The router words its own search concepts, so two runs of one question can read different chapters. In a live test one answer said the material has nothing on the income-tax treatment of leases, although it does; the next run of the same question covered it.
+- **Two-column tables.** Some tables are flattened when the PDF is read, and the model can mix up the columns. In a live test it attached the private-company quorum (two members) to public companies, next to the correct figures.
+- **Latency.** On Haiku 5.5 a baseline question takes about 10 seconds, Phase 5 about 26 and a wide question about 52. On NVIDIA's free endpoint Phase 5 took about 6 minutes.
+
+## Upgrade path
+
+The errors that remain are mostly method errors in hard questions, so the next thing to try is a bigger answer model on the hard routes only. Set `HARD_LLM_MODEL` to it: compositional, chain and wide questions then get their final answer from that model, while narrow questions, the planner, the sufficiency check and the router stay on the small one. `eval.py` records the model in the run's config, so the same questions can be rerun and compared.
+
+For the providers in `llm.py` other than Anthropic this is only a config change. For a bigger Claude model, `llm.py` also has to be changed: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.

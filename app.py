@@ -1,7 +1,7 @@
 """Phase 6 - FastAPI app: ask a question, get a cited answer, with live progress.
 
     POST /ask {"question": "..."}      -> {answer, citations, unverified_refs, trace, seconds}
-    GET  /ask/stream?question=...      -> Server-Sent Events: planning, route, sub_questions,
+    GET  /ask/stream?question=...      -> Server-Sent Events: routing, route, planning, sub_questions,
                                           retrieving, sufficiency, following_refs / rewriting,
                                           answering, then done (the /ask payload) or error.
                                           A "wide" question instead streams breadth_retrieving,
@@ -11,9 +11,9 @@
 
 The system (baseline | phase4 | phase5) comes from config.APP_SYSTEM (env SYSTEM, default
 phase5) and the reasoning effort from config.REASONING_EFFORT (env REASONING_EFFORT). With
-config.APP_ROUTER (env ROUTER=1; default off, i.e. SYSTEM=phase5 without the router) phase4/phase5
-first ask the router (its own call): questions it classifies as "wide" take the map-reduce path in
-wide.py, all others the unchanged path. Independently, a request with wide=true (the page's
+config.APP_ROUTER (default on; env ROUTER=0 turns it off) phase4/phase5 first ask the router (its own
+call): "narrow" questions take the baseline path, "wide" ones the map-reduce path in wide.py, all
+others the system's own path. Independently, a request with wide=true (the page's
 wide-mode checkbox) always takes the wide path: a manual override, available with any system. The
 retrieval models load once at startup; questions run one at a time because they share the GPU.
 
@@ -76,9 +76,15 @@ def citation_label(chunk: dict) -> str:
 def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: float) -> dict:
     """The /ask response from an answer.generate / agent.run result."""
     citations, label_of = [], {}
+    base = {c["chunk_id"]: citation_label(chunks[c["chunk_id"]]) for c in out["citations"]}
     for c in out["citations"]:
         chunk = chunks[c["chunk_id"]]
-        label = citation_label(chunk)
+        label = base[c["chunk_id"]]
+        # two chunks of one long paragraph have the same label: number them, or the answer's [label]
+        # would point at both
+        same = [cid for cid in base if base[cid] == label]
+        if len(same) > 1:
+            label += f" (part {same.index(c['chunk_id']) + 1})"
         label_of[c["n"]] = label
         citations.append({"n": c["n"], "label": label, "chunk_id": c["chunk_id"],
                           "snippet": chunk["text"][:config.APP_SNIPPET_CHARS]})
@@ -163,7 +169,7 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
                 "router": app.state.router, "wide_mode": True,
                 "retriever_loaded": app.state.retriever is not None,
                 "busy": app.state.lock.locked(),
-                "models": {"answer": config.LLM_MODEL, "planner": config.PLANNER_MODEL,
+                "models": {"answer": config.LLM_MODEL, "answer_hard": config.HARD_LLM_MODEL, "planner": config.PLANNER_MODEL,
                            "sufficiency": config.SUFFICIENCY_MODEL,
                            "providers": {r: llm.provider_of(m) for r, m in (
                                ("answer", config.LLM_MODEL), ("planner", config.PLANNER_MODEL),

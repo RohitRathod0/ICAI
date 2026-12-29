@@ -119,8 +119,9 @@ def test_map_loss_cut_answers_and_takeaways(tmp_path, monkeypatch):
            "trace": {"maps": [{"doc_id": "a", "relevant": False}, {"doc_id": "b", "relevant": False},
                               {"doc_id": "c", "relevant": True}, {"doc_id": "d", "relevant": True}]}}
     (runs_dir / "p6" / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
-    text = mr.map_loss(["p6", None])
-    assert "all 3 wide slots" in text and "for 1. Those slots score 0.00" in text and "other 2 score 0.75" in text
+    text = mr.map_fix(["p6", None], [None])
+    assert "for 1 of 3 slots. Those slots scored 0.00" in text and "other 2 scored 0.75" in text and "After it" not in text
+    assert "After it, 1 of 3 slots" in mr.map_fix(["p6"], ["p6"]) and mr.map_fix([None], [None]) == ""
 
     assert mr.cut_answers("base", {"truncation_retries": "2"}) == 2             # no log: the saved count
     (tmp_path / "base.log").write_text("[llm] haiku answer cut at 2500: retrying once at 4000\n" * 3, encoding="utf-8")
@@ -134,3 +135,36 @@ def test_map_loss_cut_answers_and_takeaways(tmp_path, monkeypatch):
     out = mr.takeaways(runs, {"baseline": "bf", "phase5": "pf"})
     assert "+0.50 on the 50" in out and "-0.50 on the 11" in out and "better on 50, worse on 11" in out
     assert mr.takeaways(runs, {}) == mr.PENDING
+
+
+def test_routed_table_takes_each_row_from_the_routes_system(tmp_path, monkeypatch):
+    monkeypatch.setattr(mr, "RUNS_DIR", tmp_path)
+    monkeypatch.setattr(mr, "N_QUESTIONS", 2)
+    monkeypatch.setattr(mr, "FINAL_N", 1)
+    monkeypatch.setattr(mr, "WIDE_N", 1)
+    monkeypatch.setattr(mr, "WIDE_HELDOUT_N", 1)
+
+    def write(name, scores):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "results.jsonl").write_text("".join(json.dumps(
+            {"qid": q, "type": "x", "correctness": c, "recall": c, "all_gold_hit": c == 1, "seconds": 1,
+             "cost_usd": 0.001}) + "\n" for q, c in scores.items()), encoding="utf-8")
+
+    write("b", {"q01": 1.0, "q02": 0.0})
+    write("p", {"q01": 0.0, "q02": 1.0})
+    for name, c in (("bf", 0.5), ("pf", 1.0)):
+        write(name, {"f01": c})
+    for name, c in (("bw", 0.0), ("pw", 0.0), ("fw", 1.0)):
+        write(name, {"w01": c})
+        write(name + "h", {"h01": c})
+    routes = {"q01": "narrow", "q02": "chain", "f01": "compositional", "w01": "wide", "h01": "wide"}
+    (tmp_path / "rt").mkdir()
+    (tmp_path / "rt" / "results.jsonl").write_text(
+        "".join(json.dumps({"qid": q, "route": x}) + "\n" for q, x in routes.items()), encoding="utf-8")
+    runs = {"baseline": mr.Run("baseline", "b", None), "phase5": mr.Run("phase5", "p", None)}
+    args = (runs, {"baseline": "bf", "phase5": "pf"}, {"baseline": "bw", "phase5": "pw", "phase6fix": "fw"},
+            {"baseline": "bwh", "phase5": "pwh", "phase6fix": "fwh"})
+    out = mr.routed_table(*args, "rt")
+    assert "| Inter (2) | Routed | 1.000 |" in out and "| Inter (2) | Phase 5 | 0.500 |" in out
+    assert "| **All (5)** | Routed | 1.000 |" in out and "| **All (5)** | Baseline | 0.300 |" in out
+    assert mr.routed_table(*args, None) == mr.PENDING                          # no router labels

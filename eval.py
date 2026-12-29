@@ -370,6 +370,8 @@ def roles(system: str) -> dict:
     used = {"answer": config.LLM_MODEL, "judge": config.JUDGE_MODEL}
     if system in ("agent", "phase5", "phase6"):
         used["planner"] = config.PLANNER_MODEL
+        if config.HARD_LLM_MODEL != config.LLM_MODEL:
+            used["answer_hard"] = config.HARD_LLM_MODEL
     if system in ("phase5", "phase6"):
         used["sufficiency"] = config.SUFFICIENCY_MODEL
     if system == "phase6":
@@ -415,7 +417,7 @@ def _base_config(system: str) -> dict:
         cfg["agent_prompts"] = hashlib.sha1((agent.PLANNER + agent.SUFFICIENCY).encode()).hexdigest()[:10]
         cfg["router"] = {"prompt": hashlib.sha1(agent.ROUTE.encode()).hexdigest()[:10],
                          "reasoning_effort": config.ROUTER_REASONING_EFFORT,
-                         "max_tokens": config.ROUTER_MAX_TOKENS}
+                         "max_tokens": config.ROUTER_MAX_TOKENS, "narrow": "baseline"}
         cfg["wide_prompts"] = hashlib.sha1((wide.MAP + wide.REDUCE).encode()).hexdigest()[:10]
         cfg["max_hops"] = agent.MAX_HOPS
         cfg["loop"] = agent.LOOP_CONFIG

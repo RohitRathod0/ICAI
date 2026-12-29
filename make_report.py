@@ -38,15 +38,18 @@ KEY_QUESTIONS = {"q18": "overloaded truck, two laws: needs the double-jeopardy t
 DEFAULT_RUNS = {"baseline": "baseline-haiku-k12", "phase4": "phase4-haiku-k12", "phase5": "phase5-haiku-k12"}
 # wide questions (one concept across many chapters): run per system, scored per gold slot
 WIDE_N = 5
-WIDE_SYSTEMS = ("baseline", "phase5", "phase6")
-WIDE_LABELS = {**LABELS, "phase6": "Phase 6 (router + wide map-reduce)"}
+WIDE_SYSTEMS = ("baseline", "phase5", "phase6", "phase6fix")
+WIDE_LABELS = {**LABELS, "phase6": "Phase 6 (wide map-reduce), before the map fix",
+               "phase6fix": "Phase 6, after the map fix (dev)"}
 DEFAULT_WIDE_RUNS = {"baseline": "baseline-haiku-k12-wide", "phase5": "phase5-haiku-k12-wide",
-                     "phase6": "phase6-haiku-k12-wide"}
+                     "phase6": "phase6-haiku-k12-wide", "phase6fix": "phase6-haiku-k12-wide-mapfix"}
 WIDE_HELDOUT_N = 3               # written after the router prompt was fixed, not used for tuning
-DEFAULT_HELDOUT_RUNS = {s: f"{r}-heldout" for s, r in DEFAULT_WIDE_RUNS.items()}
+DEFAULT_HELDOUT_RUNS = {s: r.replace("-wide", "-wide-heldout") for s, r in DEFAULT_WIDE_RUNS.items()}
 FINAL_N = 11                     # CA Final set, baseline and Phase 5 only
 DEFAULT_FINAL_RUNS = {"baseline": "baseline-haiku-k12-final", "phase5": "phase5-haiku-k12-final"}
 DEFAULT_ROUTER_RUN = "router-pass-haiku"
+# the routed system: which system answers a question, by the router's label
+ROUTED = {"narrow": "baseline", "compositional": "phase5", "chain": "phase5", "wide": "phase6fix"}
 TRIED = """Tried and left out: a calculator, worked-example templates and a per-sub-question checklist in the answer step
 (`ANSWER_PROMPT=v4`). On a 7-question pilot correctness did not improve (baseline 0.50 to 0.43, Phase 5 0.43 to 0.29).
 97 of the 105 sums written out in the earlier answers were already right: the errors are method errors (a wrong figure or
@@ -289,8 +292,8 @@ def cut_answers(name: str, overall: dict) -> int:
     return max(logged, int(float(overall.get("truncation_retries") or 0)))
 
 
-def map_loss(set_runs: list[str | None]) -> str:
-    """Where the wide path loses content: gold slots whose documents were all marked NOT RELEVANT by the map step."""
+def slots_kept_lost(set_runs: list[str | None]) -> tuple[list[float], list[float]]:
+    """Scores of the wide gold slots whose chapters the map step used / marked NOT RELEVANT (all of them)."""
     kept, lost = [], []
     for run in set_runs:
         for r in load_rows(run):
@@ -299,12 +302,68 @@ def map_loss(set_runs: list[str | None]) -> str:
                 docs = gold if isinstance(gold, list) else [gold]
                 if maps and slot.get("score") is not None:
                     (kept if any(maps.get(d) for d in docs) else lost).append(slot["score"])
-    if not lost or not kept:
+    return kept, lost
+
+
+def map_fix(before: list[str | None], after: list[str | None]) -> str:
+    """What the map fix changed, over both wide sets."""
+    kept, lost = slots_kept_lost(before)
+    if not kept or not lost:
         return ""
-    return (f"Over all {len(kept) + len(lost)} wide slots, the Phase 6 map step marked the right chapter \"NOT RELEVANT\" for "
-            f"{len(lost)}. Those slots score {num(mean(lost))} on average, the other {len(kept)} score {num(mean(kept))}. So the wide "
-            "path finds the chapters but drops part of them before the answer is written. The likely cause is the map prompt: it "
-            "shows one document with the whole multi-framework question. This is not fixed yet.")
+    text = (f"**The map fix.** Before it, every map call saw one chapter and the whole multi-framework question, and marked the "
+            f"right chapter \"NOT RELEVANT\" for {len(lost)} of {len(kept) + len(lost)} slots. Those slots scored "
+            f"{num(mean(lost))} on average, the other {len(kept)} scored {num(mean(kept))}. Now each call asks only what the "
+            "chapter says about its own concept.")
+    k2, l2 = slots_kept_lost(after)
+    if k2 or l2:
+        text += (f" After it, {len(l2)} of {len(k2) + len(l2)} slots are lost that way, and the average over all slots went from "
+                 f"{num(mean(kept + lost))} to {num(mean(k2 + l2))}.")
+    return text
+
+
+def routed_rows(by_system: dict[str, list[dict]], labels: dict[str, str]) -> list[dict]:
+    """The saved row of the system each question's route maps to; [] when any row is missing."""
+    idx = {s: {r["qid"]: r for r in rows} for s, rows in by_system.items()}
+    out = [idx.get(ROUTED.get(labels.get(q), ""), {}).get(q) for q in idx.get("baseline", {})]
+    return out if out and all(out) else []
+
+
+def routed_table(runs: dict[str, Run], final_runs: dict[str, str], wide_runs: dict[str, str],
+                 heldout_runs: dict[str, str], router_run: str | None) -> str:
+    """Baseline vs Phase 5 vs routed on every question set and over all of them. No new calls: saved rows only."""
+    labels = {r["qid"]: r["route"] for r in load_rows(router_run)}
+    sets = [("Inter", {s: runs[s].rows for s in ("baseline", "phase5")}, N_QUESTIONS),
+            ("Final", {s: load_rows(final_runs.get(s)) for s in ("baseline", "phase5")}, FINAL_N),
+            ("Wide", {s: load_rows(wide_runs.get(s)) + load_rows(heldout_runs.get(s))
+                      for s in ("baseline", "phase5", "phase6fix")}, WIDE_N + WIDE_HELDOUT_N)]
+    total = {"baseline": [], "phase5": [], "routed": []}
+    header = ["Questions", "System", "Correctness", "Recall", "All gold found", "Citation precision", "Seconds per q",
+              "USD per q (with judging)"]
+    names = {"baseline": "Baseline", "phase5": "Phase 5", "routed": "Routed"}
+
+    def line(label: str, s: str, rr: list[dict]) -> list[str]:
+        pairs = sum(r.get("citation_pairs") or 0 for r in rr)
+        return [label, names[s], num(mean([r["correctness"] for r in rr if r.get("correctness") is not None]), 3),
+                num(mean([r["recall"] for r in rr])), num(mean([float(r["all_gold_hit"]) for r in rr])),
+                num(sum(r.get("citation_supported") or 0 for r in rr) / pairs) if pairs else "n/a",
+                num(mean([r["seconds"] for r in rr if r.get("seconds") is not None]), 0), usd_per_q(rr)]
+
+    out = []
+    for name, by, n in sets:
+        by = {**by, "routed": routed_rows(by, labels)}
+        for s in total:
+            if len(by[s]) < n:
+                return PENDING
+            out.append(line(f"{name} ({n})", s, by[s]))
+            total[s] += by[s]
+    n = len(total["baseline"])
+    score = {s: mean([r["correctness"] for r in total[s] if r.get("correctness") is not None]) for s in total}
+    verdict = (f"Over all {n} questions the routed system scores {score['routed'] - score['phase5']:+.3f} against Phase 5 and "
+               f"{score['routed'] - score['baseline']:+.3f} against the baseline. The narrow route changes no score, it only saves "
+               "time and cost; the whole difference to Phase 5 comes from the wide questions.")
+    same = all(r["correctness"] == p["correctness"] for r, p in zip(total["routed"], total["phase5"])
+               if labels.get(r["qid"]) == "narrow")
+    return (verdict + "\n\n" if same else "") + table(header, out + [line(f"**All ({n})**", s, total[s]) for s in total])
 
 
 def takeaways(runs: dict[str, Run], final_runs: dict[str, str]) -> str:
@@ -387,7 +446,7 @@ def wide(wide_runs: dict[str, str], n: int = WIDE_N) -> str:
         judged = [r["correctness"] for r in rr if r.get("correctness") is not None]
         pairs = sum(r.get("citation_pairs") or 0 for r in rr)
         routes = [((r.get("trace") or {}).get("route")) for r in rr]
-        if s == "phase6":
+        if s.startswith("phase6"):
             label += " (routes: " + ", ".join(f"{r['qid']} {x or '?'}" for r, x in zip(rr, routes)) + ")"
         rows.append([label, num(mean([r.get("n_retrieved") or len(r["retrieved"]) for r in rr]), 0),
                      num(mean([r["recall"] for r in rr])), num(mean([float(r["all_gold_hit"]) for r in rr])),
@@ -420,12 +479,18 @@ def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None, heldout
         "<!-- Generated by make_report.py; edit that script, not this section. -->",
         f"Runs: {status}.",
         roles(runs),
-        f"Every system gets the same budget of {k} chunks per question. "
+        f"Baseline, Phase 4 and Phase 5 get the same budget of {k} chunks per question; only the wide path (Phase 6) reads more, "
+        "up to 60. "
         f"Recall is chapter level at k = {k} (a gold document counts as found when a chunk from its "
         "chapter/unit is retrieved). Correctness is judged 0 / 0.5 / 1 against the official "
         "answer; citation precision is the share of (claim, cited source) pairs the judge finds "
         "supported. Phase 4 is derived from Phase 5's pre-loop retrieval (same plan), so it has "
         "recall only.",
+        "### Baseline vs Phase 5 vs routed\n\nThe routed system sends each question where the router says: narrow to the "
+        "baseline, compositional and chain to Phase 5, wide to Phase 6 (after the map fix). It is put together from the saved "
+        "rows of those runs. **This rule was chosen after seeing the results**, and the map fix was made after seeing how all 8 "
+        "wide questions failed, so the routed numbers are a fit to this eval set, not a clean test.\n\n"
+        + routed_table(runs, final_runs, wide_runs, heldout_runs, router_run),
         "### How to read this\n\n" + takeaways(runs, final_runs),
         "### All 50 questions, per type\n\n" + per_type(runs, "all", k),
         "### Excluding the 3 Act-mismatch questions\n\n" + per_type(runs, "excl_act_mismatch", k),
@@ -438,9 +503,10 @@ def build(runs: dict[str, Run], wide_runs: dict[str, str] | None = None, heldout
         f"scored: the {wide_k} sent to the answer step for baseline / Phase 5, every chunk sent to the map step for the "
         "wide path. Correctness is judged per framework slot (0 / 0.5 / 1 each) and averaged.\n\n"
         + wide(wide_runs),
-        "### Wide questions, held out (3)\n\nWritten after the router prompt was fixed and not used for tuning. "
-        "Their keys were not reviewed by a person.\n\n" + wide(heldout_runs, WIDE_HELDOUT_N),
-        map_loss([wide_runs.get("phase6"), heldout_runs.get("phase6")]),
+        "### Wide questions, held out (3)\n\nWritten after the router prompt was fixed. Their keys were not reviewed by a "
+        "person. **The clean test result is the row before the map fix.** The fix was made after seeing these questions fail, "
+        "so the row after it is a development result.\n\n" + wide(heldout_runs, WIDE_HELDOUT_N),
+        map_fix([d.get("phase6") for d in (wide_runs, heldout_runs)], [d.get("phase6fix") for d in (wide_runs, heldout_runs)]),
         f"### CA Final ({FINAL_N} questions, k = {final_k})\n\n"
         + small_set(final_runs, FINAL_N, ("final-single", "final-composed")),
         "### Router\n\nRoute chosen vs question type, over every eval question (Inter, Final, wide, held out). Only the wide "
@@ -473,7 +539,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", nargs="*", help="system=run for the full (answer) runs")
     ap.add_argument("--retrieval-runs", nargs="*", help="system=run for recall until the full run is done")
-    ap.add_argument("--wide-runs", nargs="*", help="system=run for the wide set (baseline, phase5, phase6)")
+    ap.add_argument("--wide-runs", nargs="*", help="system=run for the wide set (baseline, phase5, phase6, phase6fix)")
     ap.add_argument("--print", action="store_true", help="print instead of writing README.md")
     args = ap.parse_args()
     full, retr = _pairs(args.runs, DEFAULT_RUNS), _pairs(args.retrieval_runs, DEFAULT_RETRIEVAL_RUNS)
