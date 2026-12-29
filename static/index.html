@@ -3,107 +3,209 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ICAI study-material assistant</title>
+<title>ICAI multi-doc RAG</title>
+<link rel="icon" href="data:,">
+<script>
+  // before the first paint, so a saved choice does not flash the other theme
+  try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+</script>
 <style>
   :root {
-    --bg: #f6f7f9; --card: #ffffff; --ink: #1d2330; --muted: #5d6676; --line: #dde1e8;
-    --accent: #1f5fbf; --accent-soft: #e7effb; --ok: #1e7a46; --amber: #8a5a00;
-    --amber-bg: #fff4d6; --amber-line: #f0c75e; --err: #a32020; --err-bg: #fde8e8;
+    color-scheme: light dark;                       /* follows the system until the button is used */
+    --bg: light-dark(#f4f6f5, #101514);
+    --card: light-dark(#ffffff, #18201e);
+    --sunken: light-dark(#eef2f0, #111816);
+    --ink: light-dark(#17211e, #e4ebe8);
+    --muted: light-dark(#55645f, #9aaaa4);
+    --line: light-dark(#d8dfdc, #2c3835);
+    --field: light-dark(#8b9994, #63736d);
+    --accent: light-dark(#0f6650, #62c9a8);
+    --accent-ink: light-dark(#ffffff, #0c1a16);
+    --accent-soft: light-dark(#e1f0eb, #1b332c);
+    --amber: light-dark(#7a4d00, #f0c46a);
+    --amber-bg: light-dark(#fff5dc, #2d2614);
+    --amber-line: light-dark(#e8c877, #5c4a1e);
+    --err: light-dark(#9c2323, #f39a94);
+    --err-bg: light-dark(#fdecea, #331b1a);
+    --err-line: light-dark(#efbcb7, #6b3330);
   }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink);
-         font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  main { max-width: 980px; margin: 0 auto; padding: 28px 20px 60px; }
-  h1 { font-size: 22px; margin: 0 0 4px; }
-  .sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
-  textarea { width: 100%; min-height: 96px; resize: vertical; padding: 10px 12px; font: inherit;
-             border: 1px solid var(--line); border-radius: 8px; }
-  textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
-  .row { display: flex; gap: 12px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
-  button.primary { background: var(--accent); color: #fff; border: 0; border-radius: 8px;
-                   padding: 9px 18px; font: inherit; font-weight: 600; cursor: pointer; }
-  button.primary:disabled { opacity: .55; cursor: default; }
-  .meta { color: var(--muted); font-size: 13px; }
-  .timer { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); }
-  h2 { font-size: 15px; margin: 0 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-  ol.progress { list-style: none; margin: 0; padding: 0; }
-  ol.progress li { display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px dashed var(--line); font-size: 14px; }
-  ol.progress li:last-child { border-bottom: 0; }
-  ol.progress .t { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 56px; }
-  ol.progress .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); margin-top: 7px; flex: none; }
-  ol.progress li.active .dot { background: var(--accent); animation: pulse 1.1s infinite; }
-  ol.progress li.bad .dot { background: var(--err); }
-  @keyframes pulse { 50% { opacity: .25; } }
-  .answer { overflow-x: auto; }
-  .answer table { border-collapse: collapse; margin: 10px 0; font-size: 14px; }
-  .answer th, .answer td { border: 1px solid var(--line); padding: 5px 9px; text-align: left; vertical-align: top; }
-  .answer th { background: #f0f2f6; }
-  .answer pre { background: #f0f2f6; padding: 10px; border-radius: 6px; overflow-x: auto; }
-  .answer code { background: #f0f2f6; padding: 1px 4px; border-radius: 4px; font-size: 13px; }
-  .chip { display: inline-block; border: 1px solid #c4d4ef; background: var(--accent-soft); color: var(--accent);
-          border-radius: 999px; padding: 0 9px; margin: 1px 2px; font-size: 12px; line-height: 20px;
-          cursor: pointer; white-space: nowrap; font-weight: 600; }
-  .chip:hover, .chip.open { background: var(--accent); color: #fff; border-color: var(--accent); }
-  .snippet { border-left: 3px solid var(--accent); background: #f8fafd; padding: 10px 12px; margin: 8px 0;
-             font-size: 13.5px; white-space: pre-wrap; border-radius: 0 6px 6px 0; }
-  .snippet .head { font-weight: 600; color: var(--accent); margin-bottom: 4px; white-space: normal; }
-  .snippet .id { color: var(--muted); font-size: 12px; font-weight: 400; }
-  .warn { background: var(--amber-bg); border: 1px solid var(--amber-line); color: var(--amber);
-          border-radius: 8px; padding: 8px 12px; margin: 8px 0; font-size: 14px; }
-  .error { background: var(--err-bg); border: 1px solid #f2b6b6; color: var(--err); border-radius: 8px; padding: 10px 12px; }
-  details { margin-top: 4px; }
-  summary { cursor: pointer; font-weight: 600; }
-  .trace h3 { font-size: 14px; margin: 14px 0 6px; }
-  .trace ul { margin: 4px 0; padding-left: 20px; font-size: 14px; }
-  .tag { display: inline-block; font-size: 11.5px; padding: 0 6px; border-radius: 4px; background: #eef0f4;
-         color: var(--muted); margin-left: 4px; }
-  .tag.ok { background: #e3f4ea; color: var(--ok); }
+  body { margin: 0; background: var(--bg); color: var(--ink); -webkit-text-size-adjust: 100%;
+         font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 24px 72px; }
+  button, textarea { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .hidden { display: none !important; }
+  .meta { color: var(--muted); font-size: 14px; }
+
+  header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 24px; }
+  h1 { font-size: 26px; line-height: 1.25; letter-spacing: -.01em; margin: 0; }
+  .tagline { margin: 4px 0 0; color: var(--muted); }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 24px; margin-bottom: 16px; }
+  .cardhead { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  h2 { font-size: 18px; line-height: 1.3; margin: 0; }
+  .cardhead .btn { margin-left: auto; }
+
+  .btn { background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; min-height: 36px;
+         font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-size: 16px; padding: 8px 24px; min-height: 44px; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn:disabled { opacity: .55; cursor: default; }
+
+  label.field { display: block; font-weight: 600; margin-bottom: 8px; }
+  textarea { display: block; width: 100%; min-height: 112px; max-height: 320px; field-sizing: content; resize: vertical; padding: 12px 14px; background: var(--bg);
+             border: 1px solid var(--field); border-radius: 8px; }
+  textarea::placeholder { color: var(--muted); opacity: 1; }
+  .row { display: flex; gap: 12px 20px; align-items: center; margin-top: 16px; flex-wrap: wrap; }
+  .check { display: flex; gap: 8px; align-items: center; font-size: 14px; cursor: pointer; }
+  .check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); flex: none; }
+  .status { margin: 12px 0 0; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  details > summary { cursor: pointer; font-weight: 600; }
+  ol.progress { list-style: none; margin: 12px 0 0; padding: 0; }
+  ol.progress li { display: grid; grid-template-columns: 10px 40px 1fr; gap: 10px; padding: 5px 0; font-size: 14px; overflow-wrap: anywhere; }
+  ol.progress .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+  ol.progress .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); opacity: .55; margin-top: 7px; }
+  ol.progress li.active .dot { opacity: 1; animation: pulse 1.1s infinite; }
+  ol.progress li.bad .dot { background: var(--err); opacity: 1; }
+  @keyframes pulse { 50% { opacity: .2; } }
+  @media (prefers-reduced-motion: reduce) { ol.progress li.active .dot { animation: none; } }
+
+  .answer { overflow-wrap: break-word; }
+  .answer > :first-child { margin-top: 0; }
+  .answer p { margin: 0 0 12px; }
+  .answer h3, .answer h4 { line-height: 1.35; margin: 24px 0 8px; }
+  .answer h3 { font-size: 17px; }
+  .answer h4 { font-size: 16px; }
+  .answer ul, .answer ol { margin: 0 0 12px; padding-left: 24px; }
+  .answer li { margin: 4px 0; }
+  .answer li > ul, .answer li > ol { margin: 4px 0; }
+  .answer hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
+  .scroll { overflow-x: auto; margin: 0 0 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 8px 12px 8px 0; text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  .answer td, .answer th { min-width: 104px; }
+  pre, code { background: var(--sunken); border-radius: 4px; font-size: 13.5px; }
+  pre { padding: 12px; overflow-x: auto; }
+  code { padding: 1px 5px; overflow-wrap: anywhere; }
+
+  .chip { display: inline-block; min-width: 24px; padding: 0 6px; margin: 0 1px; border: 0; border-radius: 6px; cursor: pointer;
+          background: var(--accent-soft); color: var(--accent); font-size: 13px; line-height: 22px; font-weight: 700;
+          text-align: center; font-variant-numeric: tabular-nums; }
+  .chip:hover, .chip[aria-expanded="true"] { background: var(--accent); color: var(--accent-ink); }
+  .snippet { background: var(--sunken); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 8px 0 14px;
+             font-size: 14px; font-weight: 400; }
+  .snippet .head { font-weight: 600; margin-bottom: 6px; }
+  .snippet .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  .sources { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 16px; }
+  .sources h3 { font-size: 16px; margin: 0 0 4px; }
+  .sources ol { list-style: none; margin: 0; padding: 0; }
+  .sources li + li { border-top: 1px solid var(--line); }
+  .src { display: grid; grid-template-columns: 28px 56px minmax(0, 1fr) 88px minmax(88px, auto); gap: 10px; align-items: baseline; width: 100%;
+         padding: 10px 0; background: none; border: 0; text-align: left; font-size: 14px; cursor: pointer; }
+  .src:hover .subject { color: var(--accent); text-decoration: underline; }
+  .src .n { font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
+  .src .subject { font-weight: 600; }
+
+  .note { border: 1px solid var(--line); background: var(--sunken); border-radius: 8px; padding: 10px 14px; margin: 0 0 12px; font-size: 14px; }
+  .note.info { background: var(--accent-soft); border-color: transparent; }
+  .note.warn { background: var(--amber-bg); border-color: var(--amber-line); color: var(--amber); }
+  .card.error { background: var(--err-bg); border-color: var(--err-line); }
+  .card.error h2 { color: var(--err); }
+  .card.error p { margin: 6px 0 14px; }
+  .card.error details { margin-top: 14px; font-size: 14px; }
+  .card.error details p { margin: 6px 0 0; overflow-wrap: anywhere; }
+
+  .trace h3 { font-size: 15px; margin: 18px 0 6px; }
+  .trace ul, .trace ol { margin: 4px 0; padding-left: 22px; font-size: 14px; }
+  .trace li { margin: 4px 0; overflow-wrap: anywhere; }
+  .tag { display: inline-block; font-size: 12.5px; padding: 0 7px; border-radius: 4px; background: var(--sunken); color: var(--muted); margin-left: 4px; }
+  .tag.ok { background: var(--accent-soft); color: var(--accent); }
   .tag.miss { background: var(--amber-bg); color: var(--amber); }
-  .hidden { display: none; }
-  .cov { width: 100%; border-collapse: collapse; font-size: 14px; }
-  .cov td { padding: 4px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  .cov td.r { color: var(--muted); }
+  #coverage .tag { margin: 0; white-space: nowrap; }
+
+  @media (max-width: 600px) {
+    main { padding: 20px 16px 48px; }
+    h1 { font-size: 22px; }
+    .card { padding: 16px; }
+    .btn { min-height: 44px; }
+    .btn.primary { width: 100%; }
+    .chip { line-height: 26px; min-width: 28px; }
+    .src { display: flex; flex-wrap: wrap; gap: 0; padding: 12px 0 12px 28px; }      /* subject, then "Final / Ch 13-U2 / para 5.5" */
+    .src { position: relative; }
+    .src .n { position: absolute; left: 0; }
+    .src .subject { order: 1; flex: 0 0 100%; }
+    .src .n + .loc { order: 2; }
+    .src .loc { order: 3; color: var(--muted); }
+    .src .subject ~ .loc::before { content: "/"; margin: 0 6px; }
+  }
 </style>
 </head>
 <body>
 <main>
-  <h1>ICAI study-material assistant</h1>
-  <p class="sub">CA Inter and CA Final questions, answered only from ICAI study material, with a citation on every claim.</p>
+  <header>
+    <div>
+      <h1>ICAI multi-doc RAG</h1>
+      <p class="tagline">Ask anything across 244 ICAI study materials</p>
+    </div>
+    <button class="btn" id="theme" type="button">Dark mode</button>
+  </header>
 
   <section class="card">
-    <textarea id="q" placeholder="e.g. A truck is overloaded and charged under both the Motor Vehicles Act and a state law. Can it be punished twice?"></textarea>
+    <label class="field" for="q">Your question</label>
+    <textarea id="q" maxlength="4000" placeholder="e.g. A truck is overloaded and charged under both the Motor Vehicles Act and a state law. Can it be punished twice?"></textarea>
     <div class="row">
-      <button class="primary" id="ask">Ask</button>
-      <label class="meta" title="Force the wide path: one concept across 3 or more standards / laws, each document read separately, then combined, with a coverage report">
-        <input type="checkbox" id="wide"> Wide mode (one concept across many standards / laws)</label>
-      <span class="meta" id="status">Most answers take 10 to 60 seconds. The first one after a start is slower.</span>
-      <span class="meta">Elapsed <span class="timer" id="timer">0:00</span></span>
+      <button class="btn primary" id="ask" type="button">Ask</button>
+      <label class="check" title="Reads each document separately, then combines them, and reports which documents were used">
+        <input type="checkbox" id="wide"> Wide mode: compare one concept across many standards or laws</label>
     </div>
+    <p class="meta status"><span id="status" role="status">Most answers take 10 to 60 seconds. The first one after a start is slower.</span>
+      <span class="num hidden" id="timer">0 s</span></p>
+  </section>
+
+  <section class="card error hidden" id="errorCard" role="alert">
+    <h2 id="errorTitle"></h2>
+    <p id="errorHint"></p>
+    <button class="btn" id="retry" type="button">Try again</button>
+    <details id="errorMore"><summary>Technical detail</summary><p id="errorDetail"></p></details>
   </section>
 
   <section class="card hidden" id="progressCard">
-    <h2>Progress</h2>
-    <ol class="progress" id="progress"></ol>
+    <details id="progressDetails" open>
+      <summary id="progressTitle">Progress</summary>
+      <ol class="progress" id="progress"></ol>
+    </details>
   </section>
 
   <section class="card hidden" id="answerCard">
-    <h2>Answer</h2>
-    <div id="unverified"></div>
+    <div class="cardhead">
+      <h2>Answer</h2>
+      <span class="meta num" id="took"></span>
+      <button class="btn" id="copy" type="button">Copy answer</button>
+    </div>
+    <div id="notices"></div>
     <div class="answer" id="answer"></div>
-    <div id="viewer"></div>
-    <h3 class="meta" style="margin:14px 0 4px">Sources cited</h3>
-    <div id="sources"></div>
+    <div class="sources">
+      <h3>Sources</h3>
+      <div id="sources"></div>
+    </div>
   </section>
 
   <section class="card hidden" id="coverageCard">
-    <h2>Coverage</h2>
+    <div class="cardhead"><h2>Coverage</h2></div>
     <div id="coverage"></div>
   </section>
 
   <section class="card hidden" id="traceCard">
     <details id="traceDetails">
-      <summary>Trace: sub-questions, sufficiency hops, references followed</summary>
+      <summary>Trace: how this answer was found</summary>
       <div class="trace" id="trace"></div>
     </details>
   </section>
@@ -111,38 +213,64 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let es = null, timerId = null, started = 0, citations = [];
+const show = (id, on = true) => $(id).classList.toggle("hidden", !on);
+let es = null, timerId = null, queuedId = null, started = 0, result = null, last = null;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fmt = (s) => { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const fmt = (s) => { s = Math.max(0, Math.round(s)); return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`; };
 
-// ---- small markdown renderer (headings, lists, tables, code, bold/italic) - no build step, no CDN
+const clock = (s) => { s = Math.max(0, Math.floor(s)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+
+// ---- light / dark: the system setting until the button is used, then the saved choice
+const isDark = () => (document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")) === "dark";
+const labelTheme = () => { $("theme").textContent = isDark() ? "Light mode" : "Dark mode"; };
+$("theme").addEventListener("click", () => {
+  const t = isDark() ? "light" : "dark";
+  document.documentElement.dataset.theme = t;
+  try { localStorage.setItem("theme", t); } catch (e) {}
+  labelTheme();
+});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", labelTheme);
+labelTheme();
+
+// ---- small markdown renderer (headings, nested lists, tables, code, bold/italic) - no build step, no CDN
 function inline(s) {
   return s.replace(/`([^`]+)`/g, "<code>$1</code>")
           .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
           .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>");
 }
+const LI = /^(\s*)([-*]|\d+[.)])\s+(.*)$/;
 function markdown(src) {
   const lines = esc(src).split(/\r?\n/), out = [];
   let i = 0, para = [];
   const flush = () => { if (para.length) { out.push(`<p>${inline(para.join(" "))}</p>`); para = []; } };
+  const list = (indent) => {                      // items at this indent; deeper ones become a nested list
+    const first = lines[i].match(LI), ordered = /\d/.test(first[2]), items = [];
+    while (i < lines.length) {
+      const m = lines[i].match(LI);
+      if (!m || m[1].length < indent) break;
+      if (m[1].length > indent + 1 && items.length) { items[items.length - 1] += list(m[1].length); continue; }
+      if (/\d/.test(m[2]) !== ordered) break;
+      items.push(inline(m[3])); i++;
+    }
+    const start = ordered ? parseInt(first[2], 10) : 1;
+    return `<${ordered ? `ol${start > 1 ? ` start="${start}"` : ""}` : "ul"}>${items.map((x) => `<li>${x}</li>`).join("")}</${ordered ? "ol" : "ul"}>`;
+  };
   while (i < lines.length) {
     const l = lines[i];
     if (/^```/.test(l)) { flush(); const buf = []; i++;
       while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
       out.push(`<pre>${buf.join("\n")}</pre>`); i++; continue; }
-    const h = l.match(/^(#{1,4})\s+(.*)$/);
-    if (h) { flush(); const n = Math.min(4, h[1].length + 2); out.push(`<h${n}>${inline(h[2])}</h${n}>`); i++; continue; }
+    const h = l.match(/^(#{1,6})\s+(.*)$/);
+    if (h) { flush(); const n = h[1].length < 3 ? 3 : 4; out.push(`<h${n}>${inline(h[2])}</h${n}>`); i++; continue; }
+    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(l)) { flush(); out.push("<hr>"); i++; continue; }
     if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
       flush(); const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
       let html = "<table><thead><tr>" + cells(l).map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
       i += 2;
       while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += "<tr>" + cells(lines[i++]).map((c) => `<td>${c}</td>`).join("") + "</tr>";
-      out.push(html + "</tbody></table>"); continue; }
-    const li = l.match(/^\s*([-*]|\d+[.)])\s+(.*)$/);
-    if (li) { flush(); const ordered = /\d/.test(li[1]), tag = ordered ? "ol" : "ul", items = [];
-      while (i < lines.length) { const m = lines[i].match(/^\s*([-*]|\d+[.)])\s+(.*)$/); if (!m) break; items.push(`<li>${inline(m[2])}</li>`); i++; }
-      out.push(`<${tag}>${items.join("")}</${tag}>`); continue; }
+      out.push(`<div class="scroll">${html}</tbody></table></div>`); continue; }
+    if (LI.test(l)) { flush(); out.push(list(l.match(LI)[1].length)); continue; }
     if (/^\s*$/.test(l)) { flush(); i++; continue; }
     para.push(l); i++;
   }
@@ -150,54 +278,93 @@ function markdown(src) {
   return out.join("\n");
 }
 
-// ---- answer with citation chips: "[label]" in the text -> chip for the citation(s) with that label
-function renderAnswer(res) {
-  citations = res.citations || [];
-  const byLabel = new Map();
-  citations.forEach((c, idx) => { if (!byLabel.has(c.label)) byLabel.set(c.label, []); byLabel.get(c.label).push(idx); });
-  const tokens = [];
-  let text = res.answer || "";
-  if (res.coverage) text = text.split("\n\nCoverage: ")[0];      // shown as the Coverage table below
+// ---- answer: "[label]" in the text -> a numbered chip for the source with that label
+function bodyText(res) {
+  const text = res.answer || "";
+  return res.coverage ? text.split("\n\nCoverage: ")[0] : text;      // shown as the Coverage table instead
+}
+function withNumbers(res, mark) {
+  let text = bodyText(res);
   // longest labels first, so one label that is a prefix of another is not split
-  [...byLabel.keys()].sort((a, b) => b.length - a.length).forEach((label) => {
-    text = text.split(`[${label}]`).join(`\u0000${tokens.length}\u0000`);
-    tokens.push(byLabel.get(label));
-  });
-  let html = markdown(text);
-  html = html.replace(/\u0000(\d+)\u0000/g, (_, t) => tokens[+t].map(chip).join(""));
-  $("answer").innerHTML = html;
-  $("sources").innerHTML = citations.map((_, idx) => chip(idx)).join(" ") || '<span class="meta">No sources were cited.</span>';
-  $("viewer").innerHTML = "";
-  $("unverified").innerHTML = (res.unverified_refs || []).map((r) => `<div class="warn">&#9888; ` + (/^Assumed, not in the sources/.test(r)
-    ? `<strong>Unverified assumption:</strong> ${esc(r.replace(/^Assumed, not in the sources:\s*/, ""))}. This was not found in the sources. Check it before relying on it.`
-    : `<strong>Unverified reference:</strong> ${esc(r)} is not stated in any source the answer cites. Check it before relying on it.`) + "</div>").join("");
-  document.querySelectorAll(".chip").forEach((el) => el.addEventListener("click", () => toggleSnippet(+el.dataset.idx)));
+  res.citations.map((c, idx) => [c.label, idx]).sort((a, b) => b[0].length - a[0].length)
+    .forEach(([label, idx]) => { text = text.split(`[${label}]`).join(mark(idx)); });
+  return text;
+}
+const place = (c) => `${c.source.level} / ${c.source.subject} / ${c.source.chapter_unit} / ${c.source.para}`;
+const refText = (r) => /^Assumed, not in the sources/.test(r)
+  ? ["Unverified assumption:", `${r.replace(/^Assumed, not in the sources:\s*/, "")}. This was not found in the sources. Check it before relying on it.`]
+  : ["Unverified reference:", `${r} is not stated in any source the answer cites. Check it before relying on it.`];
+function fallbackText(f) {
+  const from = /^gemini/.test(f.from) ? "Gemini" : f.from;
+  const why = { limit: `${from} has reached its usage limit for now`, unavailable: `${from} is not responding right now`,
+                not_enabled: `${from} is not switched on for this question` }[f.reason];
+  return `${why}, so Claude Haiku wrote this answer from the same study material.`;
+}
+function renderAnswer(res) {
+  result = res;
+  const html = markdown(withNumbers(res, (idx) => `\u0000${idx}\u0000`));
+  $("answer").innerHTML = html.replace(/\u0000(\d+)\u0000/g, (_, n) => chip(+n))
+    || "<p>The model returned an empty answer. Try again, or word the question differently.</p>";
+  show("copy", Boolean(html));
+  $("copy").textContent = "Copy answer";
+  $("took").textContent = `Answered in ${fmt(res.seconds)}`;
+  $("sources").innerHTML = res.citations.length ? "<ol>" + res.citations.map((c, idx) => `<li><button class="src" type="button" data-idx="${idx}" aria-expanded="false">` +
+      `<span class="n">${idx + 1}</span><span class="loc">${esc(c.source.level)}</span><span class="subject">${esc(c.source.subject)}</span>` +
+      `<span class="loc">${esc(c.source.chapter_unit)}</span><span class="loc">${esc(c.source.para)}</span></button></li>`).join("") + "</ol>"
+    : '<p class="meta">This answer cites no sources, so check it against the study material before relying on it.</p>';
+  $("notices").innerHTML = (res.fallback ? `<div class="note info"><strong>Answered by Haiku.</strong> ${esc(fallbackText(res.fallback))}</div>` : "") +
+    (res.unverified_refs || []).map((r) => { const [head, rest] = refText(r); return `<div class="note warn"><strong>${head}</strong> ${esc(rest)}</div>`; }).join("");
+  document.querySelectorAll("#answer .chip, #sources .src").forEach((el) => el.addEventListener("click", () => toggleSnippet(el)));
 }
 function chip(idx) {
-  const c = citations[idx];
-  return `<span class="chip" data-idx="${idx}" title="${esc(c.chunk_id)}">${esc(c.label)}</span>`;
+  const label = place(result.citations[idx]);
+  return `<button class="chip" type="button" data-idx="${idx}" title="${esc(label)}" aria-label="Source ${idx + 1}: ${esc(label)}" aria-expanded="false">${idx + 1}</button>`;
 }
-function toggleSnippet(idx) {
-  const id = `snip-${idx}`, existing = $(id);
-  document.querySelectorAll(`.chip[data-idx="${idx}"]`).forEach((el) => el.classList.toggle("open", !existing));
-  if (existing) { existing.remove(); return; }
-  const c = citations[idx], div = document.createElement("div");
-  div.className = "snippet"; div.id = id;
-  div.innerHTML = `<div class="head">${esc(c.label)} <span class="id">${esc(c.chunk_id)}</span></div>${esc(c.snippet)}${c.snippet.length >= 600 ? " ..." : ""}`;
-  $("viewer").prepend(div);
+// the source text opens right under the paragraph, list item, table or source row that was clicked
+function toggleSnippet(el) {
+  const open = el.snippet;
+  el.setAttribute("aria-expanded", String(!open));
+  if (open) { open.remove(); el.snippet = null; return; }
+  const c = result.citations[+el.dataset.idx], div = document.createElement("div");
+  div.className = "snippet";
+  div.innerHTML = `<div class="head">${+el.dataset.idx + 1}. ${esc(place(c))}</div><div class="body">${esc(c.snippet)}${c.snippet.length >= 600 ? " ..." : ""}</div>`;
+  const host = el.closest(".scroll, li, p, h3, h4") || el;
+  if (host.tagName === "LI") host.append(div); else host.after(div);
+  el.snippet = div;
+}
+
+// ---- copy: the answer with [1] marks, its warnings and the numbered source list, as plain text
+function copyText(res) {
+  const parts = [withNumbers(res, (idx) => `[${idx + 1}]`).trim()];
+  if ((res.unverified_refs || []).length) parts.push(res.unverified_refs.map((r) => refText(r).join(" ")).join("\n"));
+  if (res.citations.length) parts.push("Sources\n" + res.citations.map((c, idx) => `${idx + 1}. ${place(c)}`).join("\n"));
+  return parts.join("\n\n");
+}
+async function copyAnswer() {
+  const text = copyText(result);
+  let ok = true;
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) {                                      // no clipboard API on plain http from another machine
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.append(ta); ta.select();
+    ok = document.execCommand("copy"); ta.remove();
+  }
+  $("copy").textContent = ok ? "Copied" : "Copy failed";
+  setTimeout(() => { $("copy").textContent = "Copy answer"; }, 2000);
+}
+
+// ---- coverage (wide questions): documents used / found but not used
+function renderCoverage(cov) {
+  show("coverageCard", Boolean(cov));
+  if (!cov) return;
+  const used = cov.used.map((d) => `<tr><td><span class="tag ok">used</span></td><td>${esc(d.label)}</td><td></td></tr>`);
+  const not = cov.not_used.map((d) => `<tr><td><span class="tag miss">not used</span></td><td>${esc(d.label)}</td><td class="meta">${esc(d.reason)}</td></tr>`);
+  $("coverage").innerHTML = `<p class="meta">${cov.used.length} of ${cov.docs_found} documents found were used (${cov.docs_mapped} read).</p>` +
+    `<div class="scroll"><table>${used.join("")}${not.join("")}</table></div>`;
 }
 
 // ---- trace
-// ---- coverage (wide questions): documents used / found but not used
-function renderCoverage(cov) {
-  if (!cov) { $("coverageCard").classList.add("hidden"); return; }
-  const used = cov.used.map((d) => `<tr><td><span class="tag ok">used</span></td><td>${esc(d.label)}</td><td class="r"></td></tr>`);
-  const not = cov.not_used.map((d) => `<tr><td><span class="tag miss">not used</span></td><td>${esc(d.label)}</td><td class="r">${esc(d.reason)}</td></tr>`);
-  $("coverage").innerHTML = `<p class="meta">${cov.used.length} of ${cov.docs_found} documents found were used (${cov.docs_mapped} read).</p>` +
-    `<table class="cov">${used.join("")}${not.join("")}</table>`;
-  $("coverageCard").classList.remove("hidden");
-}
-
 function renderTrace(tr) {
   const parts = [`<p class="meta">System: <strong>${esc(tr.system)}</strong>` +
     (tr.route ? ` <span class="tag">route: ${esc(tr.route)}</span>` : "") +
@@ -222,90 +389,108 @@ function renderTrace(tr) {
       const acts = h.actions.map((a) => a.kind === "expand" ? `followed ${esc((a.nodes || []).join(", "))} (+${a.added.length})`
         : a.kind === "rewrite" ? `rewrote sub ${a.sub}: "${esc(a.query)}" (+${a.added.length})` : `sub ${a.sub}: nothing new`).join("; ");
       return `<li>Hop ${h.hop}: ${cov}${acts ? "<br>" + acts : ""}</li>`; }).join("") + "</ul>");
-    parts.push(`<h3>References followed</h3><p>${(tr.nodes_followed || []).map(esc).join(", ") || '<span class="meta">none</span>'}</p>`);
+    parts.push(`<h3>References followed</h3><p class="meta">${(tr.nodes_followed || []).map(esc).join(", ") || "none"}</p>`);
   }
   if (tr.retrieved) parts.push(`<h3>Chunks sent to the answer step</h3><ul>${tr.retrieved.map((c) => `<li><code>${esc(c)}</code></li>`).join("")}</ul>`);
   $("trace").innerHTML = parts.join("");
 }
 
 // ---- progress
-function describe(e) {
-  switch (e.stage) {
-    case "started": return `Started (${esc(e.system)})`;
-    case "routing": return "Choosing how to answer: narrow, several parts, or wide";
-    case "planning": return "Planning: splitting the question into sub-questions";
-    case "sub_questions": return `${e.sub_questions.length} sub-question(s): ` + e.sub_questions.map((s, i) => `<em>${i + 1}. ${esc(s.query)}</em>`).join(" &middot; ");
-    case "retrieving": return e.of === 1 ? `Searching the study material: <em>${esc(e.query)}</em>` : `Retrieving for sub-question ${e.sub} of ${e.of}: <em>${esc(e.query)}</em>`;
-    case "sufficiency": return e.status === "checking" ? `Sufficiency check, hop ${e.hop}`
-      : `Hop ${e.hop}: ${e.covered.length} covered` + (e.missing.length ? `, missing: ${e.missing.map((m) => `sub ${m.sub} (${esc(m.missing)})`).join(", ")}` : "");
-    case "following_refs": return `Following references for sub-question ${e.sub}: ${esc(e.nodes.join(", "))} (+${e.added} chunks)`;
-    case "rewriting": return `Rewriting sub-question ${e.sub} as <em>${esc(e.query)}</em>`;
-    case "answering": return `Writing the answer from ${e.n_sources} sources`;
-    case "route": return `Route: <strong>${esc(e.route)}</strong>` + (e.concepts && e.concepts.length ? ` (${e.concepts.length} concepts)` : "") + (e.forced ? " (wide mode)" : "");
-    case "breadth_retrieving": return `Breadth retrieval, concept ${e.concept} of ${e.of}: <em>${esc(e.query)}</em>`;
-    case "docs_found": return `${e.found} documents found; reading the top ${e.mapped}`;
-    case "mapping": return `Read document ${e.done} of ${e.of}` + (e.relevant ? "" : " (not relevant)");
-    case "reducing": return `Writing the answer from ${e.n_extracts} document extracts`;
-    case "done": return "Done";
-    default: return esc(e.stage);
-  }
-}
-function addStep(e, cls = "") {
+const STAGES = {
+  started: (e) => `Started (${esc(e.system)})`,
+  routing: () => "Choosing how to answer: narrow, several parts, or wide",
+  route: (e) => `Route: <strong>${esc(e.route)}</strong>` + (e.concepts && e.concepts.length ? ` (${e.concepts.length} concepts)` : "") + (e.forced ? " (wide mode)" : ""),
+  planning: () => "Planning: splitting the question into sub-questions",
+  sub_questions: (e) => `${e.sub_questions.length} sub-question(s): ` + e.sub_questions.map((s, i) => `<em>${i + 1}. ${esc(s.query)}</em>`).join(" &middot; "),
+  retrieving: (e) => e.of === 1 ? `Searching the study material: <em>${esc(e.query)}</em>` : `Retrieving for sub-question ${e.sub} of ${e.of}: <em>${esc(e.query)}</em>`,
+  sufficiency: (e) => e.status === "checking" ? `Sufficiency check, hop ${e.hop}`
+    : `Hop ${e.hop}: ${e.covered.length} covered` + (e.missing.length ? `, missing: ${e.missing.map((m) => `sub ${m.sub} (${esc(m.missing)})`).join(", ")}` : ""),
+  following_refs: (e) => `Following references for sub-question ${e.sub}: ${esc(e.nodes.join(", "))} (+${e.added} chunks)`,
+  rewriting: (e) => `Rewriting sub-question ${e.sub} as <em>${esc(e.query)}</em>`,
+  breadth_retrieving: (e) => `Breadth retrieval, concept ${e.concept} of ${e.of}: <em>${esc(e.query)}</em>`,
+  docs_found: (e) => `${e.found} documents found; reading the top ${e.mapped}`,
+  mapping: (e) => `Read document ${e.done} of ${e.of}` + (e.relevant ? "" : " (not relevant)"),
+  reducing: (e) => `Writing the answer from ${e.n_extracts} document extracts`,
+  answering: (e) => `Writing the answer from ${e.n_sources} sources`,
+  fallback: (e) => `${/^gemini/.test(e.from) ? "Gemini" : esc(e.from)} is not available: Claude Haiku is writing the answer`,
+};
+function addStep(html, t, cls) {
   document.querySelectorAll("#progress li.active").forEach((li) => li.classList.remove("active"));
   const li = document.createElement("li");
-  li.className = cls;
-  li.innerHTML = `<span class="dot"></span><span class="t">${fmt(e.t ?? (Date.now() - started) / 1000)}</span><span>${describe(e)}</span>`;
-  $("progress").appendChild(li);
+  li.className = cls || "";
+  li.innerHTML = `<span class="dot"></span><span class="t">${clock(t ?? (Date.now() - started) / 1000)}</span><span>${html}</span>`;
+  $("progress").append(li);
 }
 
 function finish(msg) {
-  clearInterval(timerId);
+  clearInterval(timerId); clearTimeout(queuedId);
   if (es) { es.close(); es = null; }
   $("ask").disabled = false;
+  show("timer", false);
   $("status").textContent = msg;
 }
+function fail(title, hint, detail) {
+  addStep(esc(title), undefined, "bad");
+  $("errorTitle").textContent = title;
+  $("errorHint").textContent = hint;
+  $("errorDetail").textContent = detail || "";
+  $("errorMore").open = false;
+  show("errorMore", Boolean(detail));
+  show("errorCard");
+  $("progressDetails").open = false;
+  finish("No answer this time.");
+}
 
-function ask() {
-  const q = $("q").value.trim();
-  if (!q || es) return;
+function ask(q, wide) {
+  if (es) return;
+  if (!q) { $("status").textContent = "Type a question first."; $("q").focus(); return; }
+  last = [q, wide];
   $("ask").disabled = true;
   $("progress").innerHTML = "";
-  ["progressCard"].forEach((id) => $(id).classList.remove("hidden"));
-  ["answerCard", "traceCard", "coverageCard"].forEach((id) => $(id).classList.add("hidden"));
-  $("status").textContent = "Working...";
+  $("progressTitle").textContent = "Progress";
+  $("progressDetails").open = true;
+  show("progressCard");
+  ["errorCard", "answerCard", "traceCard", "coverageCard"].forEach((id) => show(id, false));
+  $("status").textContent = "Working on it.";
   started = Date.now();
-  $("timer").textContent = "0:00";
+  $("timer").textContent = "0 s";
+  show("timer");
   timerId = setInterval(() => { $("timer").textContent = fmt((Date.now() - started) / 1000); }, 500);
+  // questions run one at a time: no "started" event yet means another one is still running
+  queuedId = setTimeout(() => { $("status").textContent = "Another question is being answered. Yours starts right after it."; }, 3000);
 
-  es = new EventSource(`/ask/stream?question=${encodeURIComponent(q)}${$("wide").checked ? "&wide=true" : ""}`);
-  ["started", "routing", "route", "planning", "sub_questions", "retrieving", "sufficiency", "following_refs", "rewriting", "answering",
-   "breadth_retrieving", "docs_found", "mapping", "reducing"]
-    .forEach((name) => es.addEventListener(name, (m) => addStep(JSON.parse(m.data), "active")));
+  es = new EventSource(`/ask/stream?question=${encodeURIComponent(q)}${wide ? "&wide=true" : ""}`);
+  Object.keys(STAGES).forEach((name) => es.addEventListener(name, (m) => {
+    if (name === "started") { clearTimeout(queuedId); $("status").textContent = "Working on it."; }
+    const e = JSON.parse(m.data);
+    addStep(STAGES[name](e), e.t, "active");
+  }));
   es.addEventListener("done", (m) => {
     const e = JSON.parse(m.data);
-    addStep(e);
+    addStep("Done", e.t);
     renderAnswer(e.result);
     renderTrace(e.result.trace);
     renderCoverage(e.result.coverage);
-    $("answerCard").classList.remove("hidden");
-    $("traceCard").classList.remove("hidden");
-    finish(`Answered in ${fmt(e.result.seconds)}.`);
+    show("answerCard"); show("traceCard");
+    $("progressTitle").textContent = `Progress (${$("progress").children.length} steps)`;
+    $("progressDetails").open = false;
+    finish("Done. You can ask another question.");
   });
   es.addEventListener("error", (m) => {
-    if (m.data) {               // the server's error event
+    if (m.data) {                   // the server's error event
       const e = JSON.parse(m.data);
-      addStep({ ...e, stage: "error" }, "bad");
-      $("progress").lastChild.lastChild.innerHTML = `<span class="error">${esc(e.message)}</span>`;
-      finish("Failed.");
-    } else if (es) {            // the connection dropped: do not let EventSource re-ask the question
-      addStep({ stage: "connection lost" }, "bad");
-      finish("Connection to the server was lost.");
+      fail(e.title, e.hint, e.message);
+    } else if (es) {                // the connection dropped: do not let EventSource re-ask the question
+      fail("The connection to the app was lost", "Check that the app is still running, then try again.");
     }
   });
 }
 
-$("ask").addEventListener("click", ask);
-$("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) ask(); });
+const askForm = () => ask($("q").value.trim(), $("wide").checked);
+$("ask").addEventListener("click", askForm);
+$("retry").addEventListener("click", () => ask(...last));
+$("copy").addEventListener("click", copyAnswer);
+$("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) askForm(); });
 </script>
 </body>
 </html>

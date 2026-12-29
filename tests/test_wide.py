@@ -251,10 +251,10 @@ def test_app_stream_wide_event_order_and_payload(fake_refs, monkeypatch):
                      + ["mapping"] * 20 + ["reducing", "done"])
     assert evs[2][1]["route"] == "wide" and evs[6][1] == {**evs[6][1], "found": 24, "mapped": 20}
     res = evs[-1][1]["result"]
-    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds"}
+    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds", "fallback"}
     assert res["coverage"]["docs_mapped"] == 20 and len(res["coverage"]["used"]) == 2
     assert res["unverified_refs"] == ["Section 999"] and "Coverage: 2 of 24" in res["answer"]
-    assert all(set(x) == {"n", "label", "chunk_id", "snippet"} for x in res["citations"])
+    assert all(set(x) == {"n", "label", "chunk_id", "snippet", "source"} for x in res["citations"])
     assert res["trace"]["route"] == "wide" and res["trace"]["system"] == "phase5"
 
 
@@ -411,3 +411,18 @@ def test_app_router_is_on_by_default(monkeypatch):
     assert importlib.reload(config).APP_ROUTER is False
     monkeypatch.delenv("ROUTER")
     importlib.reload(config)
+
+
+def test_wide_final_answer_falls_back_to_haiku_in_the_app(fake_refs, monkeypatch):
+    chat, state = fake_chat_factory()
+
+    def guarded(messages, model=None, role=None, **kw):
+        if model == "gemini-helium":                  # the guard allows optional models only for role "answer"
+            raise llm.ProviderRefused("refused")
+        return chat(messages, model=model, role=role, **kw)
+    monkeypatch.setattr(llm, "chat", guarded)
+    monkeypatch.setattr(config, "HARD_LLM_MODEL", "gemini-helium")
+    with TestClient(app_mod.create_app(retriever=FakeRetriever(), system="phase5", router=True)) as c:
+        res = c.post("/ask", json={"question": "Related parties across all frameworks?"}).json()
+    assert res["fallback"] == {"from": "gemini-helium", "to": "claude-haiku-5-5", "reason": "not_enabled"}
+    assert res["citations"] and state["calls"]["reduce"] == 1

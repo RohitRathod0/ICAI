@@ -235,7 +235,7 @@ def test_answer_cut_after_retry_kept_as_truncated(fake):
 def test_truncated_answer_flag_reaches_trace(fake, monkeypatch):
     import answer
     fake(reply("x [1]", stop="max_tokens"), reply("x [1]", stop="max_tokens"))
-    monkeypatch.setattr(answer.generate, "__defaults__", ("claude-haiku-5-5", None, None))   # default bound at import
+    monkeypatch.setattr(answer.generate, "__defaults__", ("claude-haiku-5-5", None, None, None))   # default bound at import
     monkeypatch.setattr(llm, "client", lambda *a, **k: (_ for _ in ()).throw(AssertionError("non-Haiku call")))
     chunk = {"chunk_id": "c1", "text": "t", "level": "CA Inter", "subject": "Accounts", "part": None,
              "doc_type": "study_material", "chapter": 1, "unit": None, "para_no": "1", "labels": [],

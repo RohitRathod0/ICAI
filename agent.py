@@ -296,14 +296,16 @@ def _no_progress(event: dict) -> None:
 
 
 def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = True,
-        loop: bool = False, progress=None, routed: bool = False, wide: bool = False) -> dict:
+        loop: bool = False, progress=None, routed: bool = False, wide: bool = False,
+        on_fallback=None) -> dict:
     """answer=False stops after retrieval (planner/sufficiency calls only): for cheap recall runs.
     loop=True adds the Phase 5 sufficiency loop after the Phase 4 retrieval.
     progress(event: dict), if given, is called at each stage (the app's live progress stream).
     routed=True asks the router first (its own call): a "wide" question takes wide.run_wide, a "narrow"
     one the baseline (one search, one answer), every other route the unchanged path below (same plan(),
     loop and answer step as Phase 5).
-    wide=True (manual override) always takes the wide path; the router call only supplies concepts."""
+    wide=True (manual override) always takes the wide path; the router call only supplies concepts.
+    on_fallback (the app only): let Haiku answer when an optional answer model is at its limit."""
     from retrieve import Retriever
 
     emit = progress or _no_progress
@@ -318,14 +320,15 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
         if routing["route"] == "wide":
             import wide as wide_path
 
-            out = wide_path.run_wide(question, routing["concepts"], retriever, answer=answer, progress=emit)
+            out = wide_path.run_wide(question, routing["concepts"], retriever, answer=answer, progress=emit,
+                                     on_fallback=on_fallback)
             route_tokens = routing["prompt_tokens"] + routing["completion_tokens"]
             out["trace"].update(_route_trace(routing))
             out["tokens"] += route_tokens
             out["seconds"] = round(time.time() - t0, 2)
             return out
         if routing["route"] == "narrow":
-            return _run_narrow(question, retriever, k, answer, routing, emit, t0)
+            return _run_narrow(question, retriever, k, answer, routing, emit, t0, on_fallback)
     emit({"stage": "planning"})
     catalog = subject_catalog(retriever.chunks)
     subs, plan_resp = plan(question, catalog)
@@ -359,7 +362,8 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace,
                 "tokens": route_tokens + plan_tokens + loop_tokens, "seconds": round(time.time() - t0, 2)}
     emit({"stage": "answering", "n_sources": len(chunks)})
-    out = generate(question, chunks, model=config.HARD_LLM_MODEL, retriever=retriever, checklist=[s["query"] for s in subs])
+    out = generate(question, chunks, model=config.HARD_LLM_MODEL, retriever=retriever,
+                   checklist=[s["query"] for s in subs], on_fallback=on_fallback)
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
@@ -374,7 +378,8 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     return out
 
 
-def _run_narrow(question: str, retriever, k: int, answer: bool, routing: dict, emit, t0: float) -> dict:
+def _run_narrow(question: str, retriever, k: int, answer: bool, routing: dict, emit, t0: float,
+                on_fallback=None) -> dict:
     """The baseline for a question routed "narrow": its search and answer call, plus the router's trace and tokens."""
     emit({"stage": "retrieving", "sub": 1, "of": 1, "query": question})
     rtrace: dict = {}
@@ -386,7 +391,7 @@ def _run_narrow(question: str, retriever, k: int, answer: bool, routing: dict, e
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace, "tokens": tokens,
                 "seconds": round(time.time() - t0, 2)}
     emit({"stage": "answering", "n_sources": len(chunks)})
-    out = generate(question, chunks, retriever=retriever)
+    out = generate(question, chunks, retriever=retriever, on_fallback=on_fallback)
     out.update({"question": question, "retrieved": [c["chunk_id"] for c in chunks],
                 "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
                           "retried_truncated": out["retried_truncated"],

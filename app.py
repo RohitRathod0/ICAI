@@ -1,11 +1,13 @@
 """Phase 6 - FastAPI app: ask a question, get a cited answer, with live progress.
 
-    POST /ask {"question": "..."}      -> {answer, citations, unverified_refs, trace, seconds}
+    POST /ask {"question": "..."}      -> {answer, citations, unverified_refs, coverage, trace, seconds,
+                                           fallback}
     GET  /ask/stream?question=...      -> Server-Sent Events: routing, route, planning, sub_questions,
                                           retrieving, sufficiency, following_refs / rewriting,
                                           answering, then done (the /ask payload) or error.
                                           A "wide" question instead streams breadth_retrieving,
-                                          docs_found, mapping (doc i/N), reducing.
+                                          docs_found, mapping (doc i/N), reducing. "fallback": Haiku
+                                          takes over from an optional answer model at its limit.
     GET  /health                       -> system, effort, models per role, retriever state
     GET  /                             -> static/index.html
 
@@ -73,7 +75,31 @@ def citation_label(chunk: dict) -> str:
     return answer_mod.citation_tag({**chunk, "subject": subject_abbr(chunk["subject"])})[1:-1]
 
 
-def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: float) -> dict:
+def friendly_error(exc: Exception) -> dict:
+    """{title, hint} in plain words for the page; the technical message is sent next to them."""
+    msg, status = str(exc), getattr(exc, "status_code", None)
+    if "spend cap" in msg:
+        return {"title": "The spending limit for this app has been reached",
+                "hint": "No more answers can be written until the limit (HAIKU_SPEND_CAP_USD) is raised."}
+    if re.search(r"No \w+ key", msg) or status in (401, 403) or "AuthenticationError" in msg:
+        return {"title": "The answer model is not set up",
+                "hint": "Its API key is missing or was not accepted. Check the .env file, then restart the app."}
+    if "RateLimitError" in msg or status == 429:
+        return {"title": "The answer model is busy", "hint": "Wait a minute, then try again."}
+    if isinstance(exc, llm.DailyLimitError) and not isinstance(exc, llm.HaikuStop):
+        return {"title": "The answer model has reached its limit for today",
+                "hint": "The limit resets daily. Try again tomorrow, or switch to another model."}
+    if "Haiku refused" in msg:
+        return {"title": "The model declined to answer this question", "hint": "Try wording it differently."}
+    if "API error" in msg or status in (408, 500, 502, 503, 504) or "Connection" in type(exc).__name__:
+        return {"title": "The answer model could not be reached",
+                "hint": "This is usually short-lived. Check the internet connection and try again."}
+    return {"title": "Something went wrong while answering", "hint": "Try again. If it keeps happening, see the "
+            "technical detail below."}
+
+
+def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: float,
+                  fallback: dict | None = None) -> dict:
     """The /ask response from an answer.generate / agent.run result."""
     citations, label_of = [], {}
     base = {c["chunk_id"]: citation_label(chunks[c["chunk_id"]]) for c in out["citations"]}
@@ -86,14 +112,18 @@ def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: floa
         if len(same) > 1:
             label += f" (part {same.index(c['chunk_id']) + 1})"
         label_of[c["n"]] = label
+        level, subject, chapter_unit, para = answer_mod.citation_parts(chunk)
         citations.append({"n": c["n"], "label": label, "chunk_id": c["chunk_id"],
+                          "source": {"level": level, "subject": subject, "chapter_unit": chapter_unit,
+                                     "para": para + label[len(base[c["chunk_id"]]):]},
                           "snippet": chunk["text"][:config.APP_SNIPPET_CHARS]})
     # [n] -> [label]; the Unverified reference lines go in unverified_refs, not the text
     text = re.sub(r"\[(\d{1,2})\]", lambda m: f"[{label_of[int(m.group(1))]}]"
                   if int(m.group(1)) in label_of else m.group(0), out["raw_answer"] or "")
     trace = {"system": system, **(out.get("trace") or {})}
     return {"answer": text, "citations": citations, "unverified_refs": list(out.get("ungrounded_refs") or []),
-            "coverage": trace.get("coverage"), "trace": trace, "seconds": round(seconds, 2)}
+            "coverage": trace.get("coverage"), "trace": trace, "seconds": round(seconds, 2),
+            "fallback": fallback}
 
 
 def run_question(question: str, retriever, system: str, progress=None, router: bool = False,
@@ -102,22 +132,29 @@ def run_question(question: str, retriever, system: str, progress=None, router: b
     wide=True forces the wide map-reduce path (manual override)."""
     emit = progress or (lambda e: None)
     t0 = time.time()
+    fallback: dict = {}
+
+    def on_fallback(info: dict) -> None:
+        fallback.update(info)
+        emit({"stage": "fallback", **info})
+
     if wide:
-        out = agent.run(question, retriever, progress=emit, wide=True)
+        out = agent.run(question, retriever, progress=emit, wide=True, on_fallback=on_fallback)
         out["trace"]["retrieved"] = out["retrieved"]
     elif system == "baseline":
         emit({"stage": "retrieving", "sub": 1, "of": 1, "query": question})
         rtrace: dict = {}
         chunks = retriever.retrieve(question, None, config.FINAL_K, rtrace)
         emit({"stage": "answering", "n_sources": len(chunks)})
-        out = answer_mod.generate(question, chunks, retriever=retriever)
+        out = answer_mod.generate(question, chunks, retriever=retriever, on_fallback=on_fallback)
         out["trace"] = {"retrieval": rtrace, "retrieved": [c["chunk_id"] for c in chunks],
                         "sources_dropped": len(chunks) - len(out["sources_sent"]),
                         "retried_truncated": out["retried_truncated"], "ungrounded_refs": out["ungrounded_refs"]}
     else:
-        out = agent.run(question, retriever, loop=(system == "phase5"), progress=emit, routed=router)
+        out = agent.run(question, retriever, loop=(system == "phase5"), progress=emit, routed=router,
+                        on_fallback=on_fallback)
         out["trace"]["retrieved"] = out["retrieved"]
-    return build_payload(out, retriever.chunks, system, time.time() - t0)
+    return build_payload(out, retriever.chunks, system, time.time() - t0, fallback or None)
 
 
 def load_retriever():
@@ -201,7 +238,8 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
                     events.put(("done", run_question(q, app.state.retriever, app.state.system, progress,
                                                      router=app.state.router, wide=wide)))
                 except Exception as exc:       # reported to the page, not swallowed
-                    events.put(("error", {"stage": "error", "message": f"{type(exc).__name__}: {exc}"[:500]}))
+                    events.put(("error", {"stage": "error", **friendly_error(exc),
+                                          "message": f"{type(exc).__name__}: {exc}"[:500]}))
 
         threading.Thread(target=work, daemon=True).start()
 

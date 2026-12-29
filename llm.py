@@ -34,6 +34,10 @@ class DailyLimitError(RuntimeError):
     """A per-day quota is used up: retrying today will not help."""
 
 
+class ProviderRefused(RuntimeError):
+    """The guard in chat(): this provider is not switched on for this role."""
+
+
 COST_USD = 0.0          # running OpenRouter cost of this process (eval.py reads it per question)
 
 
@@ -435,6 +439,41 @@ def _json_ok(resp) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------- fallback (the app only)
+FALLBACK_PROVIDERS = ("gemini", "nvidia")       # the optional answer models
+
+
+def fallback_reason(exc: Exception) -> str | None:
+    """Why Haiku should answer instead: "limit", "unavailable" or "not_enabled"; None for any other
+    error (a bad key or request), which is reported and not hidden."""
+    if isinstance(exc, ProviderRefused):
+        return "not_enabled"
+    status = getattr(exc, "status_code", None)
+    if isinstance(exc, DailyLimitError) or status == 429:
+        return "limit"
+    if status in (408, 500, 502, 503, 504) or type(exc).__name__ in ("APIConnectionError", "APITimeoutError"):
+        return "unavailable"
+    return None
+
+
+def with_haiku_fallback(call, model: str, on_fallback=None):
+    """call(model, **chat_kwargs), and call(HAIKU_MODEL) if an optional answer model is at its limit
+    or down. Only when on_fallback is given (the app passes it): evaluation runs leave it None, so a
+    run never mixes models. The optional model gets one try, so nobody waits through the back-off.
+    on_fallback({"from", "to", "reason"}) is called before Haiku starts."""
+    if on_fallback is None or provider_of(model) not in FALLBACK_PROVIDERS:
+        return call(model)
+    try:
+        return call(model, retries=1)
+    except Exception as exc:
+        reason = fallback_reason(exc)
+        if reason is None:
+            raise
+        print(f"[llm] {model}: {reason} ({type(exc).__name__}); {config.HAIKU_MODEL} answers instead")
+        on_fallback({"from": model, "to": config.HAIKU_MODEL, "reason": reason})
+    return call(config.HAIKU_MODEL)
+
+
 # ---------------------------------------------------------------------------- chat
 def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = False,
          reasoning_effort: str = config.REASONING_EFFORT, max_tokens: int = 4096, retries: int = 6,
@@ -451,7 +490,7 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
         return _chat_haiku(messages, model, json_mode, reasoning_effort, role, json_schema)
     allowed = {"gemini": config.ALLOW_GEMINI_ANSWER, "nvidia": config.ALLOW_NVIDIA_ANSWER}
     if provider in allowed and not (allowed[provider] and role == "answer"):
-        raise RuntimeError(f"Refusing {provider} model {model} for role {role!r}: allowed only for answers "
+        raise ProviderRefused(f"Refusing {provider} model {model} for role {role!r}: allowed only for answers "
                            f"with ALLOW_{provider.upper()}_ANSWER=1")
     if provider == "groq":
         max_tokens = fit_max_tokens(messages, max_tokens, model)

@@ -125,9 +125,13 @@ Environment settings:
 
 API:
 
-- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, chunk_id, snippet}], unverified_refs, trace, seconds}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`; two sources with the same label get `(part 1)`, `(part 2)`.
-- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `routing`, `route`, `planning`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error`. A wide question streams `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and its payload carries `coverage`: the documents used and those found but not used, with the reason.
+- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, source, chunk_id, snippet}], unverified_refs, coverage, trace, seconds, fallback}`. `source` is the label in parts: `{level, subject, chapter_unit, para}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`; two sources with the same label get `(part 1)`, `(part 2)`.
+- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `routing`, `route`, `planning`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error` (`title` and `hint` in plain words, `message` with the technical detail). A wide question streams `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and its payload carries `coverage`: the documents used and those found but not used, with the reason.
 - `GET /health`.
+
+When the answer model is a Gemini or NVIDIA model that is at its limit, down or not allowed for that call, the app lets Claude Haiku 5.5 answer instead: the payload's `fallback` says `{from, to, reason}` and the page shows a notice. Evaluation runs never do this; there the error stops the run.
+
+`python ui_screenshots.py` checks the page in Chrome with a fake LLM and sample text (no model, no API call) and saves screenshots in `docs/screenshots/`.
 
 The retrieval models load once at startup. Questions run one at a time, because they share the GPU.
 
@@ -389,4 +393,4 @@ Tried and left out: a calculator, worked-example templates and a per-sub-questio
 
 The errors that remain are mostly method errors in hard questions, so the next thing to try is a bigger answer model on the hard routes only. Set `HARD_LLM_MODEL` to it: compositional, chain and wide questions then get their final answer from that model, while narrow questions, the planner, the sufficiency check and the router stay on the small one. `eval.py` records the model in the run's config, so the same questions can be rerun and compared.
 
-For the providers in `llm.py` other than Anthropic this is only a config change. Gemini and NVIDIA models also need `ALLOW_GEMINI_ANSWER=1` or `ALLOW_NVIDIA_ANSWER=1`: they are refused by default, and even then allowed only for answers. For a bigger Claude model, `llm.py` also has to be changed: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.
+For the providers in `llm.py` other than Anthropic this is only a config change. Gemini and NVIDIA models also need `ALLOW_GEMINI_ANSWER=1` or `ALLOW_NVIDIA_ANSWER=1`: they are refused by default, and even then allowed only for the answer step. The final answer of a wide question is a different step, so for those two providers the app uses Haiku there. For a bigger Claude model, `llm.py` also has to be changed: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.

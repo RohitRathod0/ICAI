@@ -17,3 +17,4 @@ python-dotenv>=1.0
 fastapi==0.170.1
 uvicorn>=0.30
 httpx>=0.27          # FastAPI TestClient
+playwright==1.66.1   # ui_screenshots.py only

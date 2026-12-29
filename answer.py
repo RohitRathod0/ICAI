@@ -61,8 +61,8 @@ SYSTEM_V1 = SYSTEM
 SYSTEM = SYSTEMS[config.ANSWER_PROMPT]
 
 
-def citation_tag(c: dict) -> str:
-    """[level / subject / chapter-unit / para] as required by the PRD."""
+def citation_parts(c: dict) -> tuple[str, str, str, str]:
+    """(level, subject, chapter-unit, para) of a chunk."""
     level = c["level"].replace("CA ", "")
     subject = c["subject"] + (f" ({c['part']})" if c.get("part") else "")
     if c["doc_type"] == "study_material":
@@ -73,7 +73,12 @@ def citation_tag(c: dict) -> str:
     para = c.get("para_no") or (c["labels"][0] if c.get("labels") else f"p{c['page_start']}")
     if para and not re.match(r"^(Illustration|Example|Question|p\d)", para):
         para = f"para {para}"
-    return f"[{level} / {subject} / {loc} / {para}]"
+    return level, subject, loc, para
+
+
+def citation_tag(c: dict) -> str:
+    """[level / subject / chapter-unit / para] as required by the PRD."""
+    return "[" + " / ".join(citation_parts(c)) + "]"
 
 
 def format_sources(chunks: list[dict]) -> str:
@@ -135,16 +140,23 @@ def _extra_prompt(units: list[list[dict]], checklist: list[str]) -> str:
 
 
 def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL, retriever=None,
-             checklist: list[str] | None = None) -> dict:
+             checklist: list[str] | None = None, on_fallback=None) -> dict:
     """retriever (to look up method templates) and checklist (Phase 5's sub-questions) are used by
-    the v4 prompt only."""
+    the v4 prompt only. on_fallback: see llm.with_haiku_fallback; the prompt is built again for Haiku,
+    which has its own source budget."""
+    return llm.with_haiku_fallback(
+        lambda m, **kw: _generate(question, chunks, m, retriever, checklist, **kw), model, on_fallback)
+
+
+def _generate(question: str, chunks: list[dict], model: str, retriever, checklist: list[str] | None,
+              **chat_kw) -> dict:
     v4 = config.ANSWER_PROMPT == "v4"
     units = find_templates(question, retriever, chunks) if v4 and retriever is not None else []
     checklist = (checklist or []) if v4 else []
     extra = _extra_prompt(units, checklist)
     user, sent = build_user_prompt(question, chunks, model=model, extra=extra)
     resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
-                    model=model, role="answer")
+                    model=model, role="answer", **chat_kw)
     retried = False
     if resp.get("finish_reason") == "length" and len(sent) > 1:
         # Output cut (the TPM cap left too little room after a long prompt): retry once
@@ -154,7 +166,7 @@ def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL, r
         if len(sent2) < len(sent):
             first = resp
             resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user2}],
-                            model=model, max_tokens=config.RETRY_OUTPUT_TOKENS, role="answer")
+                            model=model, max_tokens=config.RETRY_OUTPUT_TOKENS, role="answer", **chat_kw)
             for key in ("prompt_tokens", "completion_tokens", "seconds"):
                 resp[key] += first[key]
             sent, retried = sent2, True

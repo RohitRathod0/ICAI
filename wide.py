@@ -203,7 +203,12 @@ def build_sources(docs: list[dict], maps: list[dict]) -> tuple[list[dict], list[
     return sources, blocks
 
 
-def reduce(question: str, docs: list[dict], maps: list[dict]) -> dict:
+def reduce(question: str, docs: list[dict], maps: list[dict], on_fallback=None) -> dict:
+    return llm.with_haiku_fallback(lambda m, **kw: _reduce(question, docs, maps, m, **kw),
+                                   config.HARD_LLM_MODEL, on_fallback)
+
+
+def _reduce(question: str, docs: list[dict], maps: list[dict], model: str, **chat_kw) -> dict:
     """Final answer from the extracts; on a truncated answer, retry once with the lower half of
     the extracts dropped (the same retry-with-fewer-sources policy as the single-shot answer)."""
     sources, blocks = build_sources(docs, maps)
@@ -214,7 +219,7 @@ def reduce(question: str, docs: list[dict], maps: list[dict]) -> dict:
     def call(bl):
         user = "Document extracts:\n\n" + "\n\n---\n\n".join(bl) + f"\n\n===\n\nQuestion: {question}"
         return llm.chat([{"role": "system", "content": REDUCE}, {"role": "user", "content": user}],
-                        model=config.HARD_LLM_MODEL, role="reduce")
+                        model=model, role="reduce", **chat_kw)
 
     resp, retried = call(blocks), False
     if resp.get("finish_reason") == "length" and len(blocks) > 1:
@@ -261,7 +266,8 @@ def coverage_note(cov: dict) -> str:
 
 
 # ---------------------------------------------------------------- the path
-def run_wide(question: str, concepts: list[dict], retriever, answer: bool = True, progress=None) -> dict:
+def run_wide(question: str, concepts: list[dict], retriever, answer: bool = True, progress=None,
+             on_fallback=None) -> dict:
     """Breadth retrieval -> map -> reduce -> coverage. Returns the same keys as agent.run."""
     emit = progress or (lambda e: None)
     t0 = time.time()
@@ -275,7 +281,7 @@ def run_wide(question: str, concepts: list[dict], retriever, answer: bool = True
 
     maps = map_docs(docs, progress=emit)
     emit({"stage": "reducing", "n_extracts": sum(m["relevant"] for m in maps)})
-    red = reduce(question, docs, maps)
+    red = reduce(question, docs, maps, on_fallback)
     sources = red["sources"]
     raw = red["raw"]
     text, citations = resolve_citations(raw, sources)

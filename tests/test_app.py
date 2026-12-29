@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as app_mod
+import config
 import llm
 import refs
 
@@ -97,8 +98,8 @@ def _events(body: str) -> list[tuple[str, dict]]:
 
 
 def _check_payload(res: dict) -> None:
-    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds"}
-    assert all(set(c) == {"n", "label", "chunk_id", "snippet"} for c in res["citations"])
+    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds", "fallback"}
+    assert all(set(c) == {"n", "label", "chunk_id", "snippet", "source"} for c in res["citations"])
     assert isinstance(res["seconds"], float)
 
 
@@ -123,6 +124,9 @@ def test_ask_phase5_payload_citations_and_unverified_refs(fake_llm):
     assert by_id["aa1"]["label"] == "Inter / AA / Ch 5 / para 3.1"
     assert by_id["gca"]["label"] == "Inter / Law / Ch 1 / para 26"
     assert by_id["gca"]["snippet"].startswith("Double jeopardy")
+    assert by_id["fr1"]["source"] == {"level": "Final", "subject": "Financial Reporting",
+                                      "chapter_unit": "Ch 13-U2", "para": "para 5.5"}
+    assert res["fallback"] is None
     assert "[Final / FR / Ch 13-U2 / para 5.5]" in res["answer"] and "[1]" not in res["answer"]
     assert "Unverified reference" not in res["answer"]          # moved to unverified_refs
     assert res["unverified_refs"] == ["Section 999"]
@@ -191,6 +195,7 @@ def test_stream_reports_errors(monkeypatch):
     with _client("baseline") as c:
         evs = _events(c.get("/ask/stream", params={"question": "Q"}).text)
     assert evs[-1][0] == "error" and "provider down" in evs[-1][1]["message"]
+    assert evs[-1][1]["title"] == "Something went wrong while answering" and evs[-1][1]["hint"]
 
 
 def test_bad_system_and_index_page():
@@ -216,3 +221,80 @@ def test_sources_with_the_same_label_are_told_apart():
     labels = [c["label"] for c in res["citations"]]
     assert len(set(labels)) == 3 and labels[0].endswith("(part 1)") and labels[1].endswith("(part 2)")
     assert "part" not in labels[2] and res["answer"] == f"First [{labels[0]}]. Second [{labels[1]}]. Third [{labels[2]}]."
+
+
+# ---- fallback to Haiku: the app only, for the optional answer models only
+GEMINI = "gemini-helium"
+
+
+class _Status(Exception):
+    def __init__(self, code):
+        super().__init__(f"HTTP {code}")
+        self.status_code = code
+
+
+def _gemini_down(monkeypatch, exc, calls):
+    """The fake LLM's chat, but every Gemini call raises exc."""
+    inner = llm.chat
+
+    def chat(messages, model=None, **kw):
+        calls.append((model, kw.get("retries")))
+        if str(model).startswith("gemini"):
+            raise exc
+        return inner(messages, model=model, **kw)
+    monkeypatch.setattr(llm, "chat", chat)
+    monkeypatch.setattr(config, "HARD_LLM_MODEL", GEMINI)
+
+
+@pytest.mark.parametrize("exc, reason", [(llm.DailyLimitError("quota"), "limit"), (_Status(429), "limit"),
+                                         (_Status(503), "unavailable"), (llm.ProviderRefused("off"), "not_enabled")])
+def test_gemini_limit_is_answered_by_haiku_with_a_notice(fake_llm, monkeypatch, exc, reason):
+    calls = []
+    _gemini_down(monkeypatch, exc, calls)
+    with _client() as c:
+        evs = _events(c.get("/ask/stream", params={"question": "Q"}).text)
+    info = {"from": GEMINI, "to": "claude-haiku-5-5", "reason": reason}
+    assert evs[-1][0] == "done" and evs[-1][1]["result"]["fallback"] == info
+    assert evs[-1][1]["result"]["citations"]
+    assert [{k: d[k] for k in info} for e, d in evs if e == "fallback"] == [info]
+    assert calls[-2:] == [(GEMINI, 1), ("claude-haiku-5-5", None)]          # one try, no back-off wait
+
+
+def test_no_fallback_outside_the_app_or_for_other_errors(fake_llm, monkeypatch):
+    import agent
+    calls = []
+    _gemini_down(monkeypatch, llm.DailyLimitError("quota"), calls)
+    with pytest.raises(llm.DailyLimitError):                    # an evaluation run: no on_fallback
+        agent.run("Q", FakeRetriever(), loop=True)
+    assert "claude-haiku-5-5" not in [m for m, _ in calls]
+    _gemini_down(monkeypatch, _Status(401), calls)                # a rejected key is reported, not hidden
+    with _client() as c:
+        evs = _events(c.get("/ask/stream", params={"question": "Q"}).text)
+    assert evs[-1][0] == "error" and evs[-1][1]["title"] == "The answer model is not set up"
+
+
+def test_haiku_and_groq_errors_never_switch_models():
+    seen = []
+
+    def call(model, **kw):
+        seen.append(model)
+        raise llm.DailyLimitError("limit")
+    for model in ("claude-haiku-5-5", "openai/gpt-oss-120b"):
+        with pytest.raises(llm.DailyLimitError):
+            llm.with_haiku_fallback(call, model, on_fallback=seen.append)
+    assert seen == ["claude-haiku-5-5", "openai/gpt-oss-120b"]
+
+
+@pytest.mark.parametrize("exc, title", [
+    (llm.HaikuStop("Haiku spend cap: $1.99 spent"), "The spending limit for this app has been reached"),
+    (llm.HaikuStop("No Anthropic key: set ANTHROPIC_API_KEY in .env"), "The answer model is not set up"),
+    (llm.HaikuStop("Haiku API error (answer): RateLimitError: 429"), "The answer model is busy"),
+    (llm.HaikuStop("Haiku API error (answer): APIConnectionError: x"), "The answer model could not be reached"),
+    (llm.HaikuStop("Haiku refused (answer): None"), "The model declined to answer this question"),
+    (llm.DailyLimitError("quota used up"), "The answer model has reached its limit for today"),
+    (_Status(503), "The answer model could not be reached"),
+    (KeyError("x"), "Something went wrong while answering"),
+])
+def test_friendly_errors(exc, title):
+    out = app_mod.friendly_error(exc)
+    assert out["title"] == title and out["hint"]
