@@ -125,7 +125,7 @@ HAIKU_PROMPT_EST_FACTOR = 1.3        # cl100k count x this = Haiku token estimat
 HAIKU_SPEND_CAP_USD = float(os.environ.get("HAIKU_SPEND_CAP_USD", "2.0"))
 HAIKU_LEDGER = DATA_DIR / "haiku_spend.json"
 HAIKU_CALL_LOG = DATA_DIR / "haiku_calls.jsonl"
-HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 1500, "sufficiency": 600,
+HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 1500, "sufficiency": 1200,
                          "judge": 1000, "router": 300, "map": 600}
 HAIKU_RETRY_ROLES = ("answer", "reduce")   # a cut reply is retried once at HAIKU_RETRY_MAX_TOKENS
 HAIKU_RETRY_MAX_TOKENS = 4000
@@ -139,6 +139,11 @@ HAIKU_THINKING_RETRY_MAX_TOKENS = 12000
 # An answer still cut after its retry is kept as truncated (trace flag answer_truncated), judged
 # as-is, and the run goes on. Any other role's cut reply still stops the run.
 HAIKU_KEEP_TRUNCATED_ROLES = ("answer",)
+# JSON roles: a cut-off or malformed reply is retried once at 2x the cap; a second failure makes
+# the caller fall back (planner: bare question; sufficiency: covered; router: non-wide; judge:
+# score missing, excluded from the means and counted). Only API errors, refusals and the spend
+# cap stop a run.
+HAIKU_JSON_ROLES = ("plan", "sufficiency", "router", "judge")
 # ANSWER_PROMPT=v2 adds two rules to the answer prompt (compute in full; cite only source facts).
 # Opt-in so the unfinished NVIDIA runs keep the prompt they started with; recorded in run_config.
 ANSWER_PROMPT = os.environ.get("ANSWER_PROMPT", "v1")

@@ -158,9 +158,26 @@ def judge_correctness(item: dict, answer_text: str) -> dict:
     resp = llm.chat([{"role": "system", "content": JUDGE_CORRECTNESS}, {"role": "user", "content": user}],
                     model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=1000,
                     role="judge")
-    out = json.loads(resp["text"])
+    out = _judge_json(resp)
+    if out is None:
+        return {"score": None, "reason": JUDGE_MISSING, "judge_missing": True}
     score = float(out.get("score", 0))
     return {"score": score if score in (0.0, 0.5, 1.0) else 0.0, "reason": out.get("reason", "")}
+
+
+JUDGE_MISSING = "judge failed twice (cut or malformed JSON): score missing"
+
+
+def _judge_json(resp: dict) -> dict | None:
+    """The judge's JSON object, or None when it failed (cut / malformed after the retry): the
+    score then counts as missing, excluded from the means and counted. Same for every system."""
+    if resp.get("json_failed"):
+        return None
+    try:
+        out = json.loads(resp["text"])
+    except (ValueError, TypeError):
+        return None
+    return out if isinstance(out, dict) else None
 
 
 def judge_slots(item: dict, answer_text: str) -> dict:
@@ -173,12 +190,18 @@ def judge_slots(item: dict, answer_text: str) -> dict:
         resp = llm.chat([{"role": "system", "content": JUDGE_SLOT}, {"role": "user", "content": user}],
                         model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT,
                         max_tokens=1000, role="judge")
-        out = json.loads(resp["text"])
+        out = _judge_json(resp)
+        if out is None:                       # missing slot: left out of the average
+            slots.append({"slot": part["slot"], "score": None, "reason": JUDGE_MISSING})
+            continue
         score = float(out.get("score", 0))
         slots.append({"slot": part["slot"], "score": score if score in (0.0, 0.5, 1.0) else 0.0,
                       "reason": out.get("reason", "")})
-    return {"score": round(sum(x["score"] for x in slots) / len(slots), 3),
-            "reason": "; ".join(f"{x['slot']} {x['score']:g}" for x in slots), "slots": slots}
+    scored = [x["score"] for x in slots if x["score"] is not None]
+    return {"score": round(sum(scored) / len(scored), 3) if scored else None,
+            "reason": "; ".join(f"{x['slot']} {'missing' if x['score'] is None else format(x['score'], 'g')}"
+                                for x in slots),
+            "slots": slots, "judge_missing": len(scored) < len(slots)}
 
 
 def gold_slot_hits(gold_docs: list, retrieved: list[str], catalog: dict, chunks_meta: dict) -> list[bool]:
@@ -242,7 +265,10 @@ def judge_citations(raw_answer: str, sources: list[dict]) -> dict:
                      {"role": "user", "content": f"{src_txt}\n\n===\n\n{claim_txt}"}],
                     model=config.JUDGE_MODEL, json_mode=True, reasoning_effort=config.JUDGE_REASONING_EFFORT, max_tokens=3000,
                     role="judge")
-    verdicts = json.loads(resp["text"]).get("verdicts", [])
+    out = _judge_json(resp)
+    if out is None:                           # missing: 0 pairs, so it leaves the precision out
+        return {"pairs": 0, "supported": 0, "precision": None, "verdicts": None, "judge_missing": True}
+    verdicts = out.get("verdicts", [])
     expected = {(i, n) for i, (_, ns) in enumerate(claims, 1) for n in ns}
     got = parse_verdicts(verdicts)
     supported = sum(1 for p in expected if got.get(p, False))
@@ -285,6 +311,9 @@ def summarize(rows: list[dict]) -> list[dict]:
                 "cost_per_q": (round(sum(r.get("cost_usd") or 0 for r in rs) / len(rs), 5)
                                if any(r.get("cost_usd") for r in rs) else None),
                 "truncation_retries": sum(bool((r.get("trace") or {}).get("retried_truncated")) for r in rs),
+                "answers_truncated": sum(bool((r.get("trace") or {}).get("answer_truncated")) for r in rs),
+                "judge_missing_correctness": sum(bool((r.get("judge_missing") or {}).get("correctness")) for r in rs),
+                "judge_missing_citations": sum(bool((r.get("judge_missing") or {}).get("citations")) for r in rs),
                 "plan_fallback_rate": (round(sum(r["trace"]["plan_fallback"] for r in planned)
                                              / len(planned), 3) if planned else None),
                 "sub_questions_per_q": (round(sum(r["trace"]["n_sub_questions"] for r in planned)
@@ -372,7 +401,8 @@ def _base_config(system: str) -> dict:
                         "retry_roles": list(config.HAIKU_RETRY_ROLES),
                         "retry_max_tokens": config.HAIKU_RETRY_MAX_TOKENS,
                         "spend_cap_usd": config.HAIKU_SPEND_CAP_USD,
-                        "keep_truncated_roles": list(config.HAIKU_KEEP_TRUNCATED_ROLES)}
+                        "keep_truncated_roles": list(config.HAIKU_KEEP_TRUNCATED_ROLES),
+                        "json_roles_retry_2x_then_fallback": list(config.HAIKU_JSON_ROLES)}
         if config.HAIKU_ANSWER_THINKING:
             cfg["haiku"]["answer_thinking"] = {"type": "adaptive", "effort": config.HAIKU_THINKING_EFFORT,
                                                "max_tokens": config.HAIKU_THINKING_ANSWER_MAX_TOKENS,
@@ -512,6 +542,8 @@ def main() -> None:
                     "answer": res["answer"], "raw_answer": res.get("raw_answer"),
                     "sources_sent": res.get("sources_sent"),
                     "citation_verdicts": cit.get("verdicts"), "trace": res.get("trace"),
+                    "judge_missing": {"correctness": bool(corr.get("judge_missing")),
+                                      "citations": bool(cit.get("judge_missing"))},
                     "judge_model": None if args.retrieval_only else config.JUDGE_MODEL,
                 }
                 rows.append(row)

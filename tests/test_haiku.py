@@ -100,7 +100,7 @@ def test_reduce_cut_twice_stops(fake):
 def test_other_role_cut_stops_without_retry(fake):
     msgs = fake(reply(stop="max_tokens"))
     with pytest.raises(llm.HaikuStop):
-        llm.chat(MSG, model="claude-haiku-5-5", role="sufficiency")
+        llm.chat(MSG, model="claude-haiku-5-5", role="map")
     assert len(msgs.calls) == 1
 
 
@@ -200,6 +200,7 @@ def test_thinking_off_by_default(fake):
 
 def test_raised_caps():
     assert config.HAIKU_ROLE_MAX_TOKENS["plan"] == 1500 and config.HAIKU_ROLE_MAX_TOKENS["judge"] == 1000
+    assert config.HAIKU_ROLE_MAX_TOKENS["sufficiency"] == 1200
 
 
 def test_answer_prompt_v2(monkeypatch):
@@ -240,3 +241,76 @@ def test_refusal_still_stops_answer(fake):
     fake(reply(stop="refusal"))
     with pytest.raises(llm.HaikuStop):
         llm.chat(MSG, model="claude-haiku-5-5", role="answer")
+
+
+# ------------------------------------------------------------ JSON roles: retry 2x, then fall back
+@pytest.mark.parametrize("role", ["plan", "sufficiency", "router", "judge"])
+@pytest.mark.parametrize("bad", ["cut", "malformed"])
+def test_json_role_retried_at_double_cap(fake, role, bad):
+    first = reply('{"a": 1', stop="max_tokens") if bad == "cut" else reply('{"a": "x" "b"}')
+    msgs = fake(first, reply('{"a": 2}'))
+    r = llm.chat(MSG, model="claude-haiku-5-5", json_mode=True, role=role)
+    cap = config.HAIKU_ROLE_MAX_TOKENS[role]
+    assert [c["max_tokens"] for c in msgs.calls] == [cap, 2 * cap]
+    assert r["text"] == '{"a": 2}' and not r["json_failed"]
+
+
+@pytest.mark.parametrize("role", ["plan", "sufficiency", "router", "judge"])
+def test_json_role_twice_bad_falls_back(fake, role):
+    msgs = fake(reply("not json"), reply('{"a": 1', stop="max_tokens"))
+    r = llm.chat(MSG, model="claude-haiku-5-5", json_mode=True, role=role)
+    assert len(msgs.calls) == 2 and r["json_failed"] and r["text"] == ""
+
+
+def test_json_role_refusal_on_retry_stops(fake):
+    fake(reply("not json"), reply(stop="refusal"))
+    with pytest.raises(llm.HaikuStop, match="refused"):
+        llm.chat(MSG, model="claude-haiku-5-5", json_mode=True, role="judge")
+
+
+def test_json_role_api_error_stops(fake):
+    fake(reply("not json"), RuntimeError("500"))
+    with pytest.raises(llm.HaikuStop, match="API error"):
+        llm.chat(MSG, model="claude-haiku-5-5", json_mode=True, role="plan")
+
+
+FAILED = {"text": "", "json_failed": True, "prompt_tokens": 1, "completion_tokens": 1, "seconds": 0.0,
+          "finish_reason": "stop"}
+
+
+def test_fallbacks_at_callers(monkeypatch):
+    import agent
+    import eval as ev
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: dict(FAILED))
+    subs, resp = agent.plan("What is AS 1?", {"CA Inter": {"Accounting"}})
+    assert resp["fallback"] and subs[0]["query"] == "What is AS 1?"          # bare question
+    verdicts, _ = agent.check_sufficiency("Q", [{"query": "Q"}], [[]], 3)
+    assert verdicts[0]["covered"] and not verdicts[0]["parsed"]             # counts as covered
+    assert agent.route("Q")["route"] != "wide"                               # non-wide
+    c = ev.judge_correctness({"question": "Q", "official_answer": "A"}, "ans")
+    assert c["score"] is None and c["judge_missing"]                         # score missing
+    s = ev.judge_slots({"question": "Q", "key_slots": [{"slot": "AS", "key": "k"}]}, "ans")
+    assert s["score"] is None and s["judge_missing"]
+    cit = ev.judge_citations("Revenue is recognised when control passes to the buyer [1].\n", [{"text": "src"}])
+    assert cit["judge_missing"] and cit["pairs"] == 0
+
+
+def test_partial_slot_missing_averages_the_rest(monkeypatch):
+    import eval as ev
+    replies = iter([dict(FAILED), {**FAILED, "json_failed": False, "text": '{"score": 1, "reason": "ok"}'}])
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: next(replies))
+    s = ev.judge_slots({"question": "Q", "key_slots": [{"slot": "AS", "key": "k"},
+                                                       {"slot": "Ind AS", "key": "k"}]}, "ans")
+    assert s["score"] == 1.0 and s["judge_missing"]
+
+
+def test_missing_scores_excluded_and_counted():
+    import eval as ev
+    base = {"type": "single-doc", "recall": 1.0, "all_gold_hit": True, "tokens": 1, "seconds": 1.0,
+            "citation_pairs": 2, "citation_supported": 1, "trace": {}}
+    rows = [{**base, "correctness": 1.0, "judge_missing": {"correctness": False, "citations": False}},
+            {**base, "correctness": None, "citation_pairs": 0, "citation_supported": 0,
+             "judge_missing": {"correctness": True, "citations": True}}]
+    m = next(x for x in ev.summarize(rows) if x["subset"] == "all" and x["type"] == "overall")
+    assert m["correctness"] == 1.0 and m["citation_precision"] == 0.5
+    assert m["judge_missing_correctness"] == 1 and m["judge_missing_citations"] == 1

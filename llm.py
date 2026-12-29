@@ -368,29 +368,68 @@ def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, 
     retry_tokens = config.HAIKU_THINKING_RETRY_MAX_TOKENS if thinking else config.HAIKU_RETRY_MAX_TOKENS
     t0 = time.time()
     resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking)
+    _haiku_refusal_check(resp, role)
     prompt, completion, retried = resp.usage.input_tokens, resp.usage.output_tokens, False
-    if resp.stop_reason == "max_tokens" and role in config.HAIKU_RETRY_ROLES:
-        print(f"[llm] haiku {role} cut at {max_tokens}: retrying once at {retry_tokens}")
-        max_tokens, retried = retry_tokens, True
+
+    def again(cap):
+        nonlocal resp, prompt, completion, max_tokens, retried
+        max_tokens, retried = cap, True
         resp = _haiku_once(system, msgs, max_tokens, effort, role, est, thinking)
+        _haiku_refusal_check(resp, role)
         prompt += resp.usage.input_tokens
         completion += resp.usage.output_tokens
-    truncated = resp.stop_reason == "max_tokens" and retried and role in config.HAIKU_KEEP_TRUNCATED_ROLES
-    if truncated:
-        print(f"[llm] haiku {role} still cut at {max_tokens} after the retry: kept as truncated")
-    elif resp.stop_reason == "max_tokens":
-        raise HaikuStop(f"Haiku {role} reply cut at max_tokens={max_tokens}"
-                        + (" (after the retry)" if retried else ""))
+
+    out = {"cost_usd": None, "host": None, "finish_reason": "stop", "provider": "anthropic", "model": model,
+           "thinking": thinking, "truncated": False, "json_failed": False}
+    if role in config.HAIKU_JSON_ROLES and json_mode:
+        # cut-off or malformed JSON: once more at 2x the cap; a second failure returns empty text
+        # with json_failed=True and the caller falls back (planner: bare question; sufficiency:
+        # covered; router: non-wide; judge: score missing). Never a stop.
+        if not _json_ok(resp):
+            why = "cut" if resp.stop_reason == "max_tokens" else "malformed JSON"
+            print(f"[llm] haiku {role} {why} at {max_tokens}: retrying once at {2 * max_tokens}")
+            again(2 * max_tokens)
+            if not _json_ok(resp):
+                print(f"[llm] haiku {role} failed again at {max_tokens}: caller falls back")
+                out["json_failed"] = True
+    else:
+        if resp.stop_reason == "max_tokens" and role in config.HAIKU_RETRY_ROLES:
+            print(f"[llm] haiku {role} cut at {max_tokens}: retrying once at {retry_tokens}")
+            again(retry_tokens)
+        out["truncated"] = (resp.stop_reason == "max_tokens" and retried
+                            and role in config.HAIKU_KEEP_TRUNCATED_ROLES)
+        if out["truncated"]:
+            print(f"[llm] haiku {role} still cut at {max_tokens} after the retry: kept as truncated")
+        elif resp.stop_reason == "max_tokens":
+            raise HaikuStop(f"Haiku {role} reply cut at max_tokens={max_tokens}"
+                            + (" (after the retry)" if retried else ""))
+        elif resp.stop_reason not in ("end_turn", "stop_sequence"):
+            raise HaikuStop(f"Haiku stop_reason {resp.stop_reason!r} ({role})")
+    text = "" if out["json_failed"] else _haiku_text(resp)
+    out.update({"max_tokens": max_tokens, "text": extract_json(text) if json_mode else text,
+                "prompt_tokens": prompt, "completion_tokens": completion,
+                "seconds": round(time.time() - t0, 2), "retried_cut": retried})
+    return out
+
+
+def _haiku_text(resp) -> str:
+    return "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
+
+
+def _haiku_refusal_check(resp, role: str) -> None:
     if resp.stop_reason == "refusal":
         raise HaikuStop(f"Haiku refused ({role}): {getattr(resp, 'stop_details', None)}")
-    if resp.stop_reason not in ("end_turn", "stop_sequence") and not truncated:
-        raise HaikuStop(f"Haiku stop_reason {resp.stop_reason!r} ({role})")
-    text = "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
-    return {"cost_usd": None, "host": None, "finish_reason": "stop", "max_tokens": max_tokens,
-            "text": extract_json(text) if json_mode else text, "prompt_tokens": prompt,
-            "completion_tokens": completion, "seconds": round(time.time() - t0, 2),
-            "model": model, "provider": "anthropic", "retried_cut": retried, "thinking": thinking,
-            "truncated": truncated}
+
+
+def _json_ok(resp) -> bool:
+    """A JSON-role reply is usable: it ended normally and its JSON object parses."""
+    if resp.stop_reason not in ("end_turn", "stop_sequence"):
+        return False
+    try:
+        json.loads(extract_json(_haiku_text(resp)))
+        return True
+    except ValueError:
+        return False
 
 
 # ---------------------------------------------------------------------------- chat
