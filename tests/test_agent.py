@@ -60,16 +60,11 @@ def test_retrieve_sub_tops_up_and_drops_other_framework():
 import json
 
 import agent
-from agent import _interleave, sufficiency_loop
+from agent import merge, sufficiency_loop
 
 
 def _t(cid, doc, text="x"):
     return {"chunk_id": cid, "doc_id": doc, "framework": None, "text": text, "heading_path": []}
-
-
-def test_interleave_keeps_old_evidence():
-    got = [c["chunk_id"] for c in _interleave([_t("n1", "d"), _t("o1", "d")], [_t("o1", "d"), _t("o2", "d")])]
-    assert got == ["n1", "o1", "o2"]
 
 
 class LoopRetriever:
@@ -106,7 +101,7 @@ def test_loop_rewrites_when_no_node_helps(monkeypatch):
         [{"i": 1, "covered": False, "missing": "double jeopardy", "rewrite": "double jeopardy section 26"}],
         [{"i": 1, "covered": True}]])
     subs = [{"query": "charged twice", "level": None, "subjects": [], "framework": None}]
-    r = LoopRetriever({"double jeopardy section 26": [_t("gca26", "gca")]}, {})
+    r = LoopRetriever({"double jeopardy section 26": [_t("gca26", "gca")]}, {"gca26": 1})
     ranks, tr, _ = sufficiency_loop("Q", subs, [[_t("a", "d1")]], r, 8, [lambda c: True])
     assert [c["chunk_id"] for c in ranks[0]][:2] == ["gca26", "a"]
     assert tr["rewrites"] == ["double jeopardy section 26"] and tr["n_checks"] == 2 and tr["all_covered"]
@@ -159,3 +154,55 @@ def test_sufficiency_json_failure_counts_as_covered(monkeypatch):
     subs = [{"query": "q", "level": None, "subjects": [], "framework": None}]
     verdicts, resp = agent.check_sufficiency("Q", subs, [[_t("a", "d1")]], 2)
     assert verdicts[0]["covered"] and not verdicts[0]["parsed"] and resp["prompt_tokens"] == 0
+
+
+class SameDocRetriever:
+    """All chunks from one document; rerank scores depend on the query, as a cross-encoder's do."""
+    def __init__(self, chunks, scores):
+        self.chunks, self.scores, self.queries = {c["chunk_id"]: c for c in chunks}, scores, []
+
+    def rerank(self, query, ids):
+        self.queries.append(query)
+        table = self.scores[query]
+        return [self.chunks[i] for i in sorted(dict.fromkeys(ids), key=lambda i: -table[i])]
+
+
+def _expand_three_hops(monkeypatch, sub_scores):
+    """An initial chunk "ans" and, per hop, one new chunk of the same document."""
+    import refs
+    old, new = ["o1", "ans", "o2"], ["n1", "n2", "n3"]
+    monkeypatch.setattr(refs, "nodes_of", lambda ids: ["A s.1", "A s.2", "A s.3"])
+    monkeypatch.setattr(refs, "expand", lambda node, exclude=frozenset(): [
+        c for c in ["n" + node[-1]] if c not in exclude])
+    monkeypatch.setattr(agent, "MAX_NODES_PER_HOP", 1)
+    _fake_checks(monkeypatch, [[{"i": 1, "covered": False, "missing": "m", "rewrite": "rw"}]] * 3)
+    chunks = [_t(c, "doc") for c in old + new]
+    r = SameDocRetriever(chunks, {"rw": {**dict.fromkeys(old, 0), **dict.fromkeys(new, 9)}, "q": sub_scores})
+    subs = [{"query": "q", "level": None, "subjects": [], "framework": None}]
+    ranks, tr, _ = sufficiency_loop("Q", subs, [chunks[:3]], r, 8, [lambda c: True])
+    assert [a["added"] for h in tr["hops"] for a in h["actions"]] == [["n1"], ["n2"], ["n3"]]
+    return [c["chunk_id"] for c in merge(ranks, 8)]
+
+
+def test_initial_answer_chunk_survives_expansion_from_same_document(monkeypatch):
+    """The q04 bug: three expansions of one document filled its per-document cap."""
+    final = _expand_three_hops(monkeypatch, {"ans": 9, "o1": 3, "o2": 1, "n1": 5, "n2": 4, "n3": 2})
+    assert final == ["ans", "n1", "n2"]              # cap of 3 kept, best evidence first
+
+
+def test_better_expanded_chunks_still_replace_weak_initial_ones(monkeypatch):
+    final = _expand_three_hops(monkeypatch, {"ans": 1, "o1": 3, "o2": 2, "n1": 9, "n2": 8, "n3": 7})
+    assert final == ["n1", "n2", "n3"]
+
+
+def test_sufficiency_check_sees_the_whole_chunk(monkeypatch):
+    seen = []
+
+    def chat(messages, **kw):
+        seen.append(messages[-1]["content"])
+        return {"text": json.dumps({"sub_questions": [{"i": 1, "covered": True}]}),
+                "prompt_tokens": 1, "completion_tokens": 1}
+    monkeypatch.setattr(agent.llm, "chat", chat)
+    subs = [{"query": "q", "level": None, "subjects": [], "framework": None}]
+    agent.check_sufficiency("Q", subs, [[_t("a", "d", "x" * 5000 + " absoluta sententia")]], 2)
+    assert "absoluta sententia" in seen[0]

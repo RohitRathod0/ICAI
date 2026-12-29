@@ -42,7 +42,9 @@ class FakeRetriever:
         return [CHUNKS["fr1"], CHUNKS["aa1"]][:k]
 
     def rerank(self, query, ids):
-        return [CHUNKS[i] for i in dict.fromkeys(ids) if i in CHUNKS]
+        # the penalty chunk is the best match for the truck sub-question; else keep the given order
+        best = "gca" if "Truck" in query else None
+        return [CHUNKS[i] for i in sorted(dict.fromkeys(ids), key=lambda i: i != best) if i in CHUNKS]
 
 
 ANSWER = ("Under Ind AS 103 goodwill is tested for impairment [1]. Under AS 14 it is amortised [2]. "

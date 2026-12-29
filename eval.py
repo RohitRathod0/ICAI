@@ -385,6 +385,7 @@ def _base_config(system: str) -> dict:
         import agent
         cfg["agent_prompts"] = hashlib.sha1((agent.PLANNER + agent.SUFFICIENCY).encode()).hexdigest()[:10]
         cfg["max_hops"] = agent.MAX_HOPS
+        cfg["loop"] = agent.LOOP_CONFIG
     if system == "phase6":
         import agent
         import wide
@@ -394,6 +395,7 @@ def _base_config(system: str) -> dict:
                          "max_tokens": config.ROUTER_MAX_TOKENS}
         cfg["wide_prompts"] = hashlib.sha1((wide.MAP + wide.REDUCE).encode()).hexdigest()[:10]
         cfg["max_hops"] = agent.MAX_HOPS
+        cfg["loop"] = agent.LOOP_CONFIG
         cfg["wide"] = {"max_docs": config.WIDE_MAX_DOCS, "chunks_per_doc": config.WIDE_CHUNKS_PER_DOC,
                        "map_concurrency": config.WIDE_MAP_CONCURRENCY, "max_concepts": config.WIDE_MAX_CONCEPTS}
     if any(r["provider"] == "anthropic" for r in cfg["roles"].values()):     # only Haiku runs get this key

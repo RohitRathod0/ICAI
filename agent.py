@@ -32,7 +32,8 @@ LEVELS = ("CA Inter", "CA Final")
 MAX_SUBQ = 4
 MAX_HOPS = 3                 # Phase 5: expansion rounds after the Phase 4 retrieval
 MAX_NODES_PER_HOP = 2        # reference nodes followed per missing sub-question per hop
-SNIPPET_CHARS = 700          # chunk text shown to the sufficiency check
+# How the loop treats evidence; recorded in run_config so runs with other loop logic never mix.
+LOOP_CONFIG = {"sufficiency_text": "full_chunk", "after_expansion": "rerank_union_per_sub_question"}
 
 PLANNER = """You plan retrieval for questions about ICAI CA study material (CA Inter and CA Final).
 Split the question into 1 to {max_subq} self-contained sub-questions, one per distinct concept, provision, standard or computation step the answer needs. A question about one concept stays as one sub-question; do not pad. Each sub-question must be answerable on its own: repeat the needed facts (names, amounts, the standard or section) instead of saying "it" or "the above".
@@ -173,16 +174,18 @@ When not covered, give:
 Return JSON: {"sub_questions": [{"i": 1, "covered": true, "missing": "", "rewrite": ""}]}"""
 
 
-def _snippet(c: dict) -> str:
+def _excerpt(c: dict) -> str:
+    """The whole chunk (study chunks are at most ~1,500 tokens): a cut can hide the passage that
+    answers the sub-question and make the check report it missing."""
     head = " > ".join(c.get("heading_path") or [])
-    return f"({c['doc_id']}{' | ' + head if head else ''}) {c['text'][:SNIPPET_CHARS]}"
+    return f"({c['doc_id']}{' | ' + head if head else ''}) {c['text']}"
 
 
 def check_sufficiency(question: str, subs: list[dict], rankings: list[list[dict]], show: int) -> tuple[list[dict], dict]:
     """One LLM call: covered / missing + technical term, per sub-question."""
     parts = [f"Question:\n{question}\n"]
     for i, (sub, rank) in enumerate(zip(subs, rankings), 1):
-        ev = "\n".join(f"  [{i}.{j}] {_snippet(c)}" for j, c in enumerate(rank[:show], 1)) or "  (no excerpts)"
+        ev = "\n".join(f"  [{i}.{j}] {_excerpt(c)}" for j, c in enumerate(rank[:show], 1)) or "  (no excerpts)"
         parts.append(f"Sub-question {i}: {sub['query']}\nExcerpts:\n{ev}\n")
     try:
         resp = llm.chat([{"role": "system", "content": SUFFICIENCY}, {"role": "user", "content": "\n".join(parts)}],
@@ -209,16 +212,13 @@ def check_sufficiency(question: str, subs: list[dict], rankings: list[list[dict]
     return out, resp
 
 
-def _interleave(new: list[dict], old: list[dict]) -> list[dict]:
-    """new[0], old[0], new[1], old[1], ... without duplicates: new evidence moves up
-    without pushing out what the sub-question already had."""
-    out, seen = [], set()
-    for pair in zip(new + [None] * len(old), old + [None] * len(new)):
-        for c in pair:
-            if c is not None and c["chunk_id"] not in seen:
-                seen.add(c["chunk_id"])
-                out.append(c)
-    return out
+def _rerank_union(retriever, sub: dict, rank: list[dict], added: list[dict]) -> list[dict]:
+    """Old and new chunks of a sub-question in one cross-encoder order against that sub-question:
+    the best evidence leads whenever it was found, so merge()'s per-document cap and budget
+    cannot drop a better earlier chunk in favour of a newer one."""
+    if not added:
+        return rank
+    return retriever.rerank(sub["query"], [c["chunk_id"] for c in rank + added])
 
 
 def expand_sub(retriever, sub: dict, rank: list[dict], verdict: dict, followed: set[str],
@@ -387,7 +387,7 @@ def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]]
                 added = hits[:show]
                 entry["actions"].append({"sub": v["i"], "kind": "rewrite", "query": q, "nodes": nodes,
                                          "added": [c["chunk_id"] for c in added]})
-            rankings[i] = _interleave(added, rankings[i])
+            rankings[i] = _rerank_union(retriever, subs[i], rankings[i], added)
         if not any(a.get("added") for a in entry["actions"]):
             break                                  # nothing new to check: stop early
     trace = {"hops": hops, "n_checks": len(hops),
