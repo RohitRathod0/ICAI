@@ -126,8 +126,9 @@ def nvidia_call(messages: list[dict], model: str, effort: str, qid: str, tries: 
 
 
 def run_answers(model: str, qids: list[str], effort: str = config.REASONING_EFFORT,
-                tries: int = MAX_TRIES) -> bool:
-    """One call per missing question, saved at once. False when it stopped early."""
+                tries: int | None = None) -> bool:
+    """One call per missing question, saved at once. False when it stopped early. tries: per question
+    (default MAX_TRIES for NVIDIA, llm.chat's own for Gemini, where failed tries can use up the daily quota)."""
     if config.ANSWER_PROMPT != "v3":
         raise SystemExit("Set ANSWER_PROMPT=v3: the saved Haiku answers used it")
     from index import load_chunks
@@ -148,10 +149,10 @@ def run_answers(model: str, qids: list[str], effort: str = config.REASONING_EFFO
         t0 = time.time()
         try:
             if nvidia:
-                resp = nvidia_call(messages_for(items[q]["question"], src, NO_LATEX), model, effort, q, tries)
+                resp = nvidia_call(messages_for(items[q]["question"], src, NO_LATEX), model, effort, q, tries or MAX_TRIES)
             else:
                 resp = llm.chat(messages_for(items[q]["question"], src), model=model, role="answer",
-                                reasoning_effort=effort, max_tokens=MAX_TOKENS)
+                                reasoning_effort=effort, max_tokens=MAX_TOKENS, **({"retries": tries} if tries else {}))
         except Exception as exc:                        # daily limit, overload, bad request: stop, resume later
             print(f"[stopped] {q}: {type(exc).__name__}: {str(exc)[:400]}")
             print(f"{len(done)} answers saved in {path.name}; run the same command to resume")
@@ -348,7 +349,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stage", choices=("answer", "judge", "report", "batch-count", "batch-submit", "batch-collect", "compare"))
     ap.add_argument("--model", default=config.SONNET_MODEL)
-    ap.add_argument("--tries", type=int, default=MAX_TRIES, help="NVIDIA tries per question (1 for a smoke test)")
+    ap.add_argument("--tries", type=int, help="tries per question (1 or 2 for a smoke test)")
     ap.add_argument("--qids", help="comma-separated subset (default: all 20)")
     args = ap.parse_args()
     if args.stage == "batch-count":
