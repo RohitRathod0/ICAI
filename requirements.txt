@@ -14,6 +14,7 @@ rank_bm25>=0.2.2
 openai>=1.40
 anthropic==2.25.0
 python-dotenv>=1.0
+tzdata>=2025.1       # Pacific time for the Gemini daily count (Windows has no time zone data)
 fastapi==0.170.1
 uvicorn>=0.30
 httpx>=0.27          # FastAPI TestClient

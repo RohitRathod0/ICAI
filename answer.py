@@ -18,6 +18,7 @@ import time
 import calc
 import config
 import llm
+from plain_text import from_latex
 from templates import find as find_templates
 from templates import format_templates
 
@@ -57,6 +58,9 @@ nci = net_assets * 20%   # Non-controlling interest
 SYSTEMS = {"v1": SYSTEM, "v2": SYSTEM + SYSTEM_V2_RULES, "v3": SYSTEM_V3, "v4": SYSTEM_V4}
 if config.ANSWER_PROMPT not in SYSTEMS:
     raise RuntimeError(f"ANSWER_PROMPT must be one of {sorted(SYSTEMS)}, not {config.ANSWER_PROMPT!r}")
+# Gemini and NVIDIA models only: they write LaTeX, which the page cannot show. plain_text.py cleans up what still slips through.
+NO_LATEX = ("\n- Write formulas and figures as plain text, e.g. 1,03,500 x 15/115 = 13,500. "
+            "Never use LaTeX commands or $ signs around a formula.")
 SYSTEM_V1 = SYSTEM
 SYSTEM = SYSTEMS[config.ANSWER_PROMPT]
 
@@ -113,12 +117,12 @@ def _n_tokens(text: str) -> int:
 
 def build_user_prompt(question: str, chunks: list[dict], budget: int | None = None,
                       model: str = config.LLM_MODEL, extra: str = "") -> tuple[str, list[dict]]:
-    """Drop the lowest-ranked chunks until the prompt fits (keeps >= 1). For Haiku the sources may
-    take HAIKU_SOURCE_TOKEN_BUDGET; for the others system + user must fit PROMPT_TOKEN_BUDGET, or
+    """Drop the lowest-ranked chunks until the prompt fits (keeps >= 1). For Haiku, Gemini and
+    NVIDIA the sources may take HAIKU_SOURCE_TOKEN_BUDGET; for the others system + user must fit PROMPT_TOKEN_BUDGET, or
     `budget` if given. extra (templates, checklist) goes between the sources and the question."""
     chunks = list(chunks)
     tail = f"\n\n===\n\n{extra}" if extra else ""
-    if budget is None and llm.provider_of(model) == "anthropic":
+    if budget is None and llm.provider_of(model) in ("anthropic", *llm.FALLBACK_PROVIDERS):
         while len(chunks) > 1 and _n_tokens(format_sources(chunks)) > config.HAIKU_SOURCE_TOKEN_BUDGET:
             chunks.pop()
         return f"Sources:\n\n{format_sources(chunks)}{tail}\n\n===\n\nQuestion: {question}", chunks
@@ -155,10 +159,12 @@ def _generate(question: str, chunks: list[dict], model: str, retriever, checklis
     checklist = (checklist or []) if v4 else []
     extra = _extra_prompt(units, checklist)
     user, sent = build_user_prompt(question, chunks, model=model, extra=extra)
-    resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}],
+    optional = llm.provider_of(model) in llm.FALLBACK_PROVIDERS          # Gemini or NVIDIA: one call per question
+    system = SYSTEM + (NO_LATEX if optional else "")
+    resp = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
                     model=model, role="answer", **chat_kw)
     retried = False
-    if resp.get("finish_reason") == "length" and len(sent) > 1:
+    if resp.get("finish_reason") == "length" and len(sent) > 1 and not optional:
         # Output cut (the TPM cap left too little room after a long prompt): retry once
         # with fewer sources so the answer has RETRY_OUTPUT_TOKENS of room.
         budget = config.LLM_TPM_LIMIT - config.TPM_MARGIN - config.RETRY_OUTPUT_TOKENS
@@ -172,7 +178,7 @@ def _generate(question: str, chunks: list[dict], model: str, retriever, checklis
             sent, retried = sent2, True
     chunks = sent
     text, calc_stats = calc.render(resp["text"]) if v4 else (resp["text"], None)
-    raw = normalize_citation_marks(text)
+    raw = normalize_citation_marks(from_latex(text))
     answer, citations = resolve_citations(raw, chunks)
     ungrounded = ungrounded_references(raw, chunks)
     answer = flag_ungrounded(answer, ungrounded)

@@ -245,13 +245,15 @@ def test_app_stream_wide_event_order_and_payload(fake_refs, monkeypatch):
     monkeypatch.setattr(llm, "chat", chat)
     with TestClient(app_mod.create_app(retriever=FakeRetriever(), system="phase5", router=True)) as c:
         assert c.get("/health").json()["router"] is True
-        evs = _events(c.get("/ask/stream", params={"question": "Related parties across all frameworks?"}).text)
+        evs = _events(c.get("/ask/stream", params={"question": "Related parties across all frameworks?", "wide": True}).text)
     names = [e for e, _ in evs]
     assert names == (["started", "routing", "route"] + ["breadth_retrieving"] * 3 + ["docs_found"]
                      + ["mapping"] * 20 + ["reducing", "done"])
     assert evs[2][1]["route"] == "wide" and evs[6][1] == {**evs[6][1], "found": 24, "mapped": 20}
     res = evs[-1][1]["result"]
-    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds", "fallback"}
+    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds", "fallback",
+                        "answered_by"}
+    assert res["answered_by"]["model"] == "claude-haiku-5-5"          # wide mode runs on Haiku alone
     assert res["coverage"]["docs_mapped"] == 20 and len(res["coverage"]["used"]) == 2
     assert res["unverified_refs"] == ["Section 999"] and "Coverage: 2 of 24" in res["answer"]
     assert all(set(x) == {"n", "label", "chunk_id", "snippet", "source"} for x in res["citations"])
@@ -423,6 +425,6 @@ def test_wide_final_answer_falls_back_to_haiku_in_the_app(fake_refs, monkeypatch
     monkeypatch.setattr(llm, "chat", guarded)
     monkeypatch.setattr(config, "HARD_LLM_MODEL", "gemini-helium")
     with TestClient(app_mod.create_app(retriever=FakeRetriever(), system="phase5", router=True)) as c:
-        res = c.post("/ask", json={"question": "Related parties across all frameworks?"}).json()
+        res = c.post("/ask", json={"question": "Related parties across all frameworks?", "wide": True}).json()
     assert res["fallback"] == {"from": "gemini-helium", "to": "claude-haiku-5-5", "reason": "not_enabled"}
     assert res["citations"] and state["calls"]["reduce"] == 1

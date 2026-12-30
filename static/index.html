@@ -123,6 +123,9 @@
   .card.error details { margin-top: 14px; font-size: 14px; }
   .card.error details p { margin: 6px 0 0; overflow-wrap: anywhere; }
 
+  #by { background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 2px 10px; font-size: 14px; font-weight: 600; }
+  footer { text-align: center; padding: 8px 0 0; }
+
   .trace h3 { font-size: 15px; margin: 18px 0 6px; }
   .trace ul, .trace ol { margin: 4px 0; padding-left: 22px; font-size: 14px; }
   .trace li { margin: 4px 0; overflow-wrap: anywhere; }
@@ -163,10 +166,10 @@
     <textarea id="q" maxlength="4000" placeholder="e.g. A truck is overloaded and charged under both the Motor Vehicles Act and a state law. Can it be punished twice?"></textarea>
     <div class="row">
       <button class="btn primary" id="ask" type="button">Ask</button>
-      <label class="check" title="Reads each document separately, then combines them, and reports which documents were used">
+      <label class="check" title="Reads each document separately, then combines them, and reports which documents were used. Claude Haiku writes this answer.">
         <input type="checkbox" id="wide"> Wide mode: compare one concept across many standards or laws</label>
     </div>
-    <p class="meta status"><span id="status" role="status">Most answers take 10 to 60 seconds. The first one after a start is slower.</span>
+    <p class="meta status"><span id="status" role="status">Most answers take about a minute, long calculations two or more.</span>
       <span class="num hidden" id="timer">0 s</span></p>
   </section>
 
@@ -187,6 +190,7 @@
   <section class="card hidden" id="answerCard">
     <div class="cardhead">
       <h2>Answer</h2>
+      <span id="by"></span>
       <span class="meta num" id="took"></span>
       <button class="btn" id="copy" type="button">Copy answer</button>
     </div>
@@ -209,6 +213,8 @@
       <div class="trace" id="trace"></div>
     </details>
   </section>
+
+  <footer class="meta num hidden" id="quota"></footer>
 </main>
 
 <script>
@@ -297,7 +303,9 @@ const refText = (r) => /^Assumed, not in the sources/.test(r)
 function fallbackText(f) {
   const from = /^gemini/.test(f.from) ? "Gemini" : f.from;
   const why = { limit: `${from} has reached its usage limit for now`, unavailable: `${from} is not responding right now`,
-                not_enabled: `${from} is not switched on for this question` }[f.reason];
+                timeout: `${from} took too long to reply`, key: `${from}'s API key is missing or was not accepted`,
+                no_answer: `${from} did not finish its answer`, not_enabled: `${from} is not switched on for this question`,
+                error: `${from} returned an error` }[f.reason];
   return `${why}, so Claude Haiku wrote this answer from the same study material.`;
 }
 function renderAnswer(res) {
@@ -307,12 +315,14 @@ function renderAnswer(res) {
     || "<p>The model returned an empty answer. Try again, or word the question differently.</p>";
   show("copy", Boolean(html));
   $("copy").textContent = "Copy answer";
-  $("took").textContent = `Answered in ${fmt(res.seconds)}`;
+  $("by").textContent = `Answered by: ${res.answered_by.name}`;
+  $("by").title = res.answered_by.model;
+  $("took").textContent = `in ${fmt(res.seconds)}`;
   $("sources").innerHTML = res.citations.length ? "<ol>" + res.citations.map((c, idx) => `<li><button class="src" type="button" data-idx="${idx}" aria-expanded="false">` +
       `<span class="n">${idx + 1}</span><span class="loc">${esc(c.source.level)}</span><span class="subject">${esc(c.source.subject)}</span>` +
       `<span class="loc">${esc(c.source.chapter_unit)}</span><span class="loc">${esc(c.source.para)}</span></button></li>`).join("") + "</ol>"
     : '<p class="meta">This answer cites no sources, so check it against the study material before relying on it.</p>';
-  $("notices").innerHTML = (res.fallback ? `<div class="note info"><strong>Answered by Haiku.</strong> ${esc(fallbackText(res.fallback))}</div>` : "") +
+  $("notices").innerHTML = (res.fallback ? `<div class="note info"><strong>Haiku stepped in.</strong> ${esc(fallbackText(res.fallback))}</div>` : "") +
     (res.unverified_refs || []).map((r) => { const [head, rest] = refText(r); return `<div class="note warn"><strong>${head}</strong> ${esc(rest)}</div>`; }).join("");
   document.querySelectorAll("#answer .chip, #sources .src").forEach((el) => el.addEventListener("click", () => toggleSnippet(el)));
 }
@@ -395,6 +405,19 @@ function renderTrace(tr) {
   $("trace").innerHTML = parts.join("");
 }
 
+// ---- footer: Gemini calls today, as counted by the app
+async function showQuota() {
+  let q = null;
+  try { q = (await (await fetch("/health")).json()).gemini_quota; } catch (e) {}
+  show("quota", Boolean(q));
+  if (!q) return;
+  const at = new Date(q.resets_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  $("quota").textContent = !q.limit ? `Gemini calls today: ${q.used} (counted by this app).`
+    : `Gemini free calls today: ${q.used} of ${q.limit} used (counted by this app). ` +
+      (q.used >= q.limit ? `Claude Haiku answers until the reset at ${at}.` : `Resets at ${at}.`);
+}
+showQuota();
+
 // ---- progress
 const STAGES = {
   started: (e) => `Started (${esc(e.system)})`,
@@ -412,7 +435,7 @@ const STAGES = {
   mapping: (e) => `Read document ${e.done} of ${e.of}` + (e.relevant ? "" : " (not relevant)"),
   reducing: (e) => `Writing the answer from ${e.n_extracts} document extracts`,
   answering: (e) => `Writing the answer from ${e.n_sources} sources`,
-  fallback: (e) => `${/^gemini/.test(e.from) ? "Gemini" : esc(e.from)} is not available: Claude Haiku is writing the answer`,
+  fallback: (e) => `${/^gemini/.test(e.from) ? "Gemini" : esc(e.from)} gave no answer: Claude Haiku is writing it instead`,
 };
 function addStep(html, t, cls) {
   document.querySelectorAll("#progress li.active").forEach((li) => li.classList.remove("active"));
@@ -427,6 +450,7 @@ function finish(msg) {
   if (es) { es.close(); es = null; }
   $("ask").disabled = false;
   show("timer", false);
+  showQuota();
   $("status").textContent = msg;
 }
 function fail(title, hint, detail) {

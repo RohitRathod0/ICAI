@@ -1,23 +1,26 @@
 """Phase 6 - FastAPI app: ask a question, get a cited answer, with live progress.
 
     POST /ask {"question": "..."}      -> {answer, citations, unverified_refs, coverage, trace, seconds,
-                                           fallback}
+                                           fallback, answered_by}
     GET  /ask/stream?question=...      -> Server-Sent Events: routing, route, planning, sub_questions,
                                           retrieving, sufficiency, following_refs / rewriting,
                                           answering, then done (the /ask payload) or error.
                                           A "wide" question instead streams breadth_retrieving,
-                                          docs_found, mapping (doc i/N), reducing. "fallback": Haiku
-                                          takes over from an optional answer model at its limit.
-    GET  /health                       -> system, effort, models per role, retriever state
+                                          docs_found, mapping (doc i/N), reducing. "fallback": the
+                                          answer model failed and Haiku takes over.
+    GET  /health                       -> system, effort, models per role, retriever state, Gemini calls today
     GET  /                             -> static/index.html
 
 The system (baseline | phase4 | phase5) comes from config.APP_SYSTEM (env SYSTEM, default
 phase5) and the reasoning effort from config.REASONING_EFFORT (env REASONING_EFFORT). With
 config.APP_ROUTER (default on; env ROUTER=0 turns it off) phase4/phase5 first ask the router (its own
-call): "narrow" questions take the baseline path, "wide" ones the map-reduce path in wide.py, all
-others the system's own path. Independently, a request with wide=true (the page's
-wide-mode checkbox) always takes the wide path: a manual override, available with any system. The
-retrieval models load once at startup; questions run one at a time because they share the GPU.
+call): "narrow" questions take the baseline path, all others the system's own path. A request with
+wide=true (the page's wide-mode checkbox) takes the map-reduce path in wide.py instead: a manual
+override, available with any system.
+
+config.APP_ANSWER_MODEL (gemini-helium) writes the final answer in one call; if that call fails for any reason,
+Claude Haiku answers from the same sources. The router, planner and sufficiency check, and all of wide mode, run on
+Haiku. The retrieval models load once at startup; questions run one at a time because they share the GPU.
 
 Run:
     ./.venv/Scripts/python -m uvicorn app:app --port 8000
@@ -98,8 +101,14 @@ def friendly_error(exc: Exception) -> dict:
             "technical detail below."}
 
 
+def model_name(model: str) -> str:
+    """The short name the page shows: gemini-helium -> Gemini Helium."""
+    names = {"gemini-helium": "Gemini Helium", config.HAIKU_MODEL: "Claude Haiku"}
+    return names.get(model, model)
+
+
 def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: float,
-                  fallback: dict | None = None) -> dict:
+                  fallback: dict | None = None, model: str = config.HAIKU_MODEL) -> dict:
     """The /ask response from an answer.generate / agent.run result."""
     citations, label_of = [], {}
     base = {c["chunk_id"]: citation_label(chunks[c["chunk_id"]]) for c in out["citations"]}
@@ -123,7 +132,7 @@ def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: floa
     trace = {"system": system, **(out.get("trace") or {})}
     return {"answer": text, "citations": citations, "unverified_refs": list(out.get("ungrounded_refs") or []),
             "coverage": trace.get("coverage"), "trace": trace, "seconds": round(seconds, 2),
-            "fallback": fallback}
+            "fallback": fallback, "answered_by": {"model": model, "name": model_name(model)}}
 
 
 def run_question(question: str, retriever, system: str, progress=None, router: bool = False,
@@ -133,6 +142,7 @@ def run_question(question: str, retriever, system: str, progress=None, router: b
     emit = progress or (lambda e: None)
     t0 = time.time()
     fallback: dict = {}
+    model = config.HARD_LLM_MODEL if wide else config.APP_ANSWER_MODEL
 
     def on_fallback(info: dict) -> None:
         fallback.update(info)
@@ -146,15 +156,16 @@ def run_question(question: str, retriever, system: str, progress=None, router: b
         rtrace: dict = {}
         chunks = retriever.retrieve(question, None, config.FINAL_K, rtrace)
         emit({"stage": "answering", "n_sources": len(chunks)})
-        out = answer_mod.generate(question, chunks, retriever=retriever, on_fallback=on_fallback)
+        out = answer_mod.generate(question, chunks, model=model, retriever=retriever, on_fallback=on_fallback)
         out["trace"] = {"retrieval": rtrace, "retrieved": [c["chunk_id"] for c in chunks],
                         "sources_dropped": len(chunks) - len(out["sources_sent"]),
                         "retried_truncated": out["retried_truncated"], "ungrounded_refs": out["ungrounded_refs"]}
     else:
         out = agent.run(question, retriever, loop=(system == "phase5"), progress=emit, routed=router,
-                        on_fallback=on_fallback)
+                        on_fallback=on_fallback, answer_model=model, wide_route=False)
         out["trace"]["retrieved"] = out["retrieved"]
-    return build_payload(out, retriever.chunks, system, time.time() - t0, fallback or None)
+    return build_payload(out, retriever.chunks, system, time.time() - t0, fallback or None,
+                         fallback.get("to", model))
 
 
 def load_retriever():
@@ -206,10 +217,13 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
                 "router": app.state.router, "wide_mode": True,
                 "retriever_loaded": app.state.retriever is not None,
                 "busy": app.state.lock.locked(),
-                "models": {"answer": config.LLM_MODEL, "answer_hard": config.HARD_LLM_MODEL, "planner": config.PLANNER_MODEL,
+                "gemini_quota": (llm.gemini_quota(config.APP_ANSWER_MODEL)
+                                 if llm.provider_of(config.APP_ANSWER_MODEL) == "gemini" else None),
+                "models": {"answer": config.APP_ANSWER_MODEL, "answer_fallback": config.HAIKU_MODEL,
+                           "answer_wide_mode": config.HARD_LLM_MODEL, "planner": config.PLANNER_MODEL,
                            "sufficiency": config.SUFFICIENCY_MODEL,
                            "providers": {r: llm.provider_of(m) for r, m in (
-                               ("answer", config.LLM_MODEL), ("planner", config.PLANNER_MODEL),
+                               ("answer", config.APP_ANSWER_MODEL), ("planner", config.PLANNER_MODEL),
                                ("sufficiency", config.SUFFICIENCY_MODEL))}}}
 
     @app.post("/ask")
@@ -269,9 +283,19 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
     return app
 
 
+def allow_answer_model() -> None:
+    """Lift llm.chat's guard for the app's own answer model, in this process only and only for the answer role."""
+    provider = llm.provider_of(config.APP_ANSWER_MODEL)
+    if provider == "gemini":
+        config.ALLOW_GEMINI_ANSWER = True
+    elif provider == "nvidia":
+        config.ALLOW_NVIDIA_ANSWER = True
+
+
 def __getattr__(name: str):
     """`uvicorn app:app` builds the real app on first access; importing app.py for tests loads nothing."""
     if name == "app":
+        allow_answer_model()
         globals()["app"] = create_app()
         return globals()["app"]
     raise AttributeError(name)

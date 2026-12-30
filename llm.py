@@ -22,7 +22,8 @@ import json
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import config
 
@@ -201,7 +202,8 @@ def _handle_openrouter_error(exc, attempt: int) -> float:
     raise exc
 
 
-# ---------------------------------------------------------------------------- Gemini errors
+# ---------------------------------------------------------------------------- Gemini: quota count and errors
+_usage_lock = threading.Lock()
 _LIMIT_LINE_RE = re.compile(r"Quota exceeded for metric: (?P<metric>[^,]+), limit: (?P<limit>\d+), "
                             r"model: (?P<model>[^,]+), description: (?P<desc>[^\n]*)")
 _RETRY_IN_RE = re.compile(r"retry in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)s", re.I)
@@ -251,6 +253,38 @@ def _log_limits(quotas: list[dict]) -> None:
         for q in quotas:
             f.write(json.dumps({"time": datetime.now().isoformat(timespec="seconds"), **q}) + "\n")
             print(f"[llm] gemini quota hit: {q['metric']} per {q['per']} limit={q['limit']} model={q['model']}")
+
+
+def _pacific_now() -> datetime:
+    return datetime.now(ZoneInfo("America/Los_Angeles"))
+
+
+def _gemini_usage() -> dict[str, int]:
+    """Calls per model today; empty after midnight Pacific time, when Google resets the free quota."""
+    try:
+        rec = json.loads(config.GEMINI_USAGE.read_text(encoding="utf-8"))
+        return dict(rec["calls"]) if rec.get("day") == _pacific_now().date().isoformat() else {}
+    except (FileNotFoundError, ValueError, KeyError):
+        return {}
+
+
+def _count_gemini_call(model: str, used_up: bool = False) -> None:
+    """Add one request (a failed one counts against the quota too), or mark the day as used up."""
+    with _usage_lock:
+        calls = _gemini_usage()
+        n = calls.get(model, 0)
+        calls[model] = max(n, config.GEMINI_DAILY_LIMIT) if used_up else n + 1
+        config.GEMINI_USAGE.parent.mkdir(parents=True, exist_ok=True)
+        config.GEMINI_USAGE.write_text(json.dumps({"day": _pacific_now().date().isoformat(), "calls": calls}),
+                                       encoding="utf-8")
+
+
+def gemini_quota(model: str) -> dict:
+    """{model, used, limit, resets_at}: this project's own count for today. Calls made elsewhere with the
+    same key are not in it until Google says the day is used up."""
+    midnight = (_pacific_now() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return {"model": model, "used": _gemini_usage().get(model, 0), "limit": config.GEMINI_DAILY_LIMIT,
+            "resets_at": midnight.isoformat()}
 
 
 def _handle_gemini_error(exc, attempt: int, retries: int) -> float:
@@ -484,33 +518,46 @@ def _json_ok(resp) -> bool:
 FALLBACK_PROVIDERS = ("gemini", "nvidia")       # the optional answer models
 
 
-def fallback_reason(exc: Exception) -> str | None:
-    """Why Haiku should answer instead: "limit", "unavailable" or "not_enabled"; None for any other
-    error (a bad key or request), which is reported and not hidden."""
+class NoAnswer(RuntimeError):
+    """The optional answer model replied, but with no text or a cut-off answer."""
+
+
+def fallback_reason(exc: Exception) -> str:
+    """Why Haiku answers instead: "limit", "timeout", "unavailable", "key", "not_enabled", "no_answer" or
+    "error" (anything else)."""
+    status, name, msg = getattr(exc, "status_code", None), type(exc).__name__, str(exc)
     if isinstance(exc, ProviderRefused):
         return "not_enabled"
-    status = getattr(exc, "status_code", None)
+    if isinstance(exc, NoAnswer):
+        return "no_answer"
     if isinstance(exc, DailyLimitError) or status == 429:
         return "limit"
-    if status in (408, 500, 502, 503, 504) or type(exc).__name__ in ("APIConnectionError", "APITimeoutError"):
+    if name == "APITimeoutError" or status in (408, 504):
+        return "timeout"
+    if status in (500, 502, 503) or name == "APIConnectionError":
         return "unavailable"
-    return None
+    if status in (401, 403) or re.search(r"No \w+ key|API key", msg):      # Google sends 400 for a bad key
+        return "key"
+    return "error"
 
 
 def with_haiku_fallback(call, model: str, on_fallback=None):
-    """call(model, **chat_kwargs), and call(HAIKU_MODEL) if an optional answer model is at its limit
-    or down. Only when on_fallback is given (the app passes it): evaluation runs leave it None, so a
-    run never mixes models. The optional model gets one try, so nobody waits through the back-off.
+    """call(model, **chat_kwargs), and call(HAIKU_MODEL) if an optional answer model fails in any way:
+    limit, error, no reply within APP_ANSWER_TIMEOUT_S, empty or cut-off answer. Only when on_fallback is
+    given (the app passes it): evaluation runs leave it None, so a run never mixes models. The optional
+    model gets one try, so nobody waits through the back-off and a question costs one call of its quota.
     on_fallback({"from", "to", "reason"}) is called before Haiku starts."""
     if on_fallback is None or provider_of(model) not in FALLBACK_PROVIDERS:
         return call(model)
     try:
-        return call(model, retries=1)
+        out = call(model, retries=1, timeout=config.APP_ANSWER_TIMEOUT_S)
+        resp = out.get("llm") or out.get("resp") or {}
+        if not (resp.get("text") or "").strip() or resp.get("finish_reason") not in ("stop", None):
+            raise NoAnswer(f"finish_reason {resp.get('finish_reason')!r}, {len(resp.get('text') or '')} characters")
+        return out
     except Exception as exc:
         reason = fallback_reason(exc)
-        if reason is None:
-            raise
-        print(f"[llm] {model}: {reason} ({type(exc).__name__}); {config.HAIKU_MODEL} answers instead")
+        print(f"[llm] {model}: {reason} ({type(exc).__name__}: {str(exc)[:200]}); {config.HAIKU_MODEL} answers instead")
         on_fallback({"from": model, "to": config.HAIKU_MODEL, "reason": reason})
     return call(config.HAIKU_MODEL)
 
@@ -519,13 +566,14 @@ def with_haiku_fallback(call, model: str, on_fallback=None):
 def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = False,
          reasoning_effort: str = config.REASONING_EFFORT, max_tokens: int = 4096, retries: int = 6,
          token_floor: bool = True, role: str | None = None,
-         json_schema: dict | None = None) -> dict:
+         json_schema: dict | None = None, timeout: float | None = None) -> dict:
     """Return {"text", "prompt_tokens", "completion_tokens", "seconds", "model", "provider",
     "finish_reason", "max_tokens"}. token_floor=False skips the NVIDIA output floor, for small
     fixed-size replies (the router) whose caller handles a cut reply. role names the call
     (answer, reduce, plan, sufficiency, judge, router, map): Haiku takes its max_tokens from it;
     other providers ignore it. json_schema: Haiku must reply in this shape (structured outputs);
-    other providers ignore it."""
+    other providers ignore it. timeout: seconds to wait for this reply instead of the client's own
+    limit (not for Haiku)."""
     provider = provider_of(model)
     if provider == "anthropic":
         return _chat_haiku(messages, model, json_mode, reasoning_effort, role, json_schema)
@@ -537,6 +585,8 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
         max_tokens = fit_max_tokens(messages, max_tokens, model)
     if provider == "nvidia" and token_floor:
         max_tokens = max(max_tokens, config.NVIDIA_MIN_MAX_TOKENS)
+    if provider == "gemini":
+        max_tokens = max(max_tokens, config.GEMINI_MIN_MAX_TOKENS)
     host = upstream_host(model)
     kwargs = {"model": model[3:] if host else model, "messages": messages, "temperature": 0,
               "max_tokens": max_tokens}
@@ -557,11 +607,19 @@ def chat(messages: list[dict], model: str = config.LLM_MODEL, json_mode: bool = 
             if provider in ("mistral", "nvidia"):
                 _pace(provider)
             t_call = time.time()
-            resp = client(provider).chat.completions.create(**kwargs)
+            api = client(provider)
+            if timeout:
+                api = api.with_options(timeout=timeout)
+            if provider == "gemini":
+                _count_gemini_call(model)
+            resp = api.chat.completions.create(**kwargs)
             break
         except DailyLimitError:
             raise
         except Exception as exc:  # rate limits / transient errors: back off and retry
+            if provider == "gemini" and getattr(exc, "status_code", None) == 429 and any(
+                    q["per"] == "day" for q in parse_gemini_quota(_error_body(exc))):
+                _count_gemini_call(model, used_up=True)
             if attempt == retries - 1:
                 raise
             if provider == "nvidia":

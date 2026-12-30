@@ -98,7 +98,8 @@ def _events(body: str) -> list[tuple[str, dict]]:
 
 
 def _check_payload(res: dict) -> None:
-    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds", "fallback"}
+    assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds", "fallback",
+                        "answered_by"}
     assert all(set(c) == {"n", "label", "chunk_id", "snippet", "source"} for c in res["citations"])
     assert isinstance(res["seconds"], float)
 
@@ -108,6 +109,8 @@ def test_health():
         h = c.get("/health").json()
     assert h["status"] == "ok" and h["system"] == "phase5" and h["retriever_loaded"]
     assert h["reasoning_effort"] and set(h["models"]["providers"]) == {"answer", "planner", "sufficiency"}
+    assert h["models"]["answer"] == GEMINI and h["models"]["planner"] == h["models"]["sufficiency"] == "claude-haiku-5-5"
+    assert set(h["gemini_quota"]) == {"model", "used", "limit", "resets_at"}
 
 
 def test_ask_phase5_payload_citations_and_unverified_refs(fake_llm):
@@ -126,7 +129,7 @@ def test_ask_phase5_payload_citations_and_unverified_refs(fake_llm):
     assert by_id["gca"]["snippet"].startswith("Double jeopardy")
     assert by_id["fr1"]["source"] == {"level": "Final", "subject": "Financial Reporting",
                                       "chapter_unit": "Ch 13-U2", "para": "para 5.5"}
-    assert res["fallback"] is None
+    assert res["fallback"] is None and res["answered_by"] == {"model": GEMINI, "name": "Gemini Helium"}
     assert "[Final / FR / Ch 13-U2 / para 5.5]" in res["answer"] and "[1]" not in res["answer"]
     assert "Unverified reference" not in res["answer"]          # moved to unverified_refs
     assert res["unverified_refs"] == ["Section 999"]
@@ -243,34 +246,81 @@ def _gemini_down(monkeypatch, exc, calls):
             raise exc
         return inner(messages, model=model, **kw)
     monkeypatch.setattr(llm, "chat", chat)
-    monkeypatch.setattr(config, "HARD_LLM_MODEL", GEMINI)
+    monkeypatch.setattr(config, "APP_ANSWER_MODEL", GEMINI)
 
 
-@pytest.mark.parametrize("exc, reason", [(llm.DailyLimitError("quota"), "limit"), (_Status(429), "limit"),
-                                         (_Status(503), "unavailable"), (llm.ProviderRefused("off"), "not_enabled")])
-def test_gemini_limit_is_answered_by_haiku_with_a_notice(fake_llm, monkeypatch, exc, reason):
+@pytest.mark.parametrize("exc, reason", [
+    (llm.DailyLimitError("quota"), "limit"), (_Status(429), "limit"), (_Status(503), "unavailable"),
+    (_Status(504), "timeout"), (llm.ProviderRefused("off"), "not_enabled"), (_Status(401), "key"),
+    (RuntimeError("No Gemini key: set GEMINI_API_KEY in .env"), "key"), (_Status(400), "error"), (ValueError("x"), "error")])
+def test_any_gemini_error_is_answered_by_haiku_with_a_notice(fake_llm, monkeypatch, exc, reason):
     calls = []
     _gemini_down(monkeypatch, exc, calls)
     with _client() as c:
         evs = _events(c.get("/ask/stream", params={"question": "Q"}).text)
     info = {"from": GEMINI, "to": "claude-haiku-5-5", "reason": reason}
-    assert evs[-1][0] == "done" and evs[-1][1]["result"]["fallback"] == info
-    assert evs[-1][1]["result"]["citations"]
+    res = evs[-1][1]["result"]
+    assert evs[-1][0] == "done" and res["fallback"] == info and res["citations"]
+    assert res["answered_by"] == {"model": "claude-haiku-5-5", "name": "Claude Haiku"}
     assert [{k: d[k] for k in info} for e, d in evs if e == "fallback"] == [info]
     assert calls[-2:] == [(GEMINI, 1), ("claude-haiku-5-5", None)]          # one try, no back-off wait
 
 
-def test_no_fallback_outside_the_app_or_for_other_errors(fake_llm, monkeypatch):
+@pytest.mark.parametrize("text, finish", [("", "stop"), ("  \n", None), ("Half an ans", "length"), ("x", "content_filter")])
+def test_an_empty_or_cut_gemini_answer_goes_to_haiku_after_one_call(fake_llm, monkeypatch, text, finish):
+    inner, calls = llm.chat, []
+
+    def chat(messages, model=None, **kw):
+        calls.append(model)
+        out = inner(messages, model=model, **kw)
+        return {**out, "text": text, "finish_reason": finish} if model == GEMINI else out
+    monkeypatch.setattr(llm, "chat", chat)
+    with _client() as c:
+        res = c.post("/ask", json={"question": "Q"}).json()
+    assert res["fallback"]["reason"] == "no_answer" and res["answered_by"]["name"] == "Claude Haiku"
+    assert calls.count(GEMINI) == 1 and res["citations"]
+
+
+@pytest.mark.parametrize("route", ["narrow", "compositional", "chain", "wide"])
+def test_one_gemini_call_writes_the_answer_on_every_route(fake_llm, monkeypatch, route):
+    inner, calls = llm.chat, []
+
+    def chat(messages, model=None, role=None, **kw):
+        calls.append((role, model))
+        if role == "router":
+            return {"text": json.dumps({"route": route, "concepts": [{"query": "a"}, {"query": "b"}]}), "prompt_tokens": 1,
+                    "completion_tokens": 1, "seconds": 0.0, "finish_reason": "stop"}
+        return inner(messages, model=model, role=role, **kw)
+    monkeypatch.setattr(llm, "chat", chat)
+    with _client(router=True) as c:
+        res = c.post("/ask", json={"question": "Q"}).json()
+    assert res["trace"]["route"] == route and res["coverage"] is None           # wide: the Phase 5 path, not wide.py
+    assert [c for c in calls if c[1] == GEMINI] == [("answer", GEMINI)] == calls[-1:]
+    assert {m for r, m in calls if r != "answer"} == {"claude-haiku-5-5"}
+    assert ("plan" in {r for r, _ in calls}) is (route != "narrow")
+
+
+def test_no_fallback_outside_the_app(fake_llm, monkeypatch):
     import agent
     calls = []
     _gemini_down(monkeypatch, llm.DailyLimitError("quota"), calls)
     with pytest.raises(llm.DailyLimitError):                    # an evaluation run: no on_fallback
-        agent.run("Q", FakeRetriever(), loop=True)
-    assert "claude-haiku-5-5" not in [m for m, _ in calls]
-    _gemini_down(monkeypatch, _Status(401), calls)                # a rejected key is reported, not hidden
+        agent.run("Q", FakeRetriever(), loop=True, answer_model=GEMINI)
+    assert calls[-1][0] == GEMINI
+
+
+def test_only_the_real_app_lifts_the_gemini_guard(monkeypatch):
+    monkeypatch.setattr(config, "ALLOW_GEMINI_ANSWER", False)
+    with _client():
+        assert config.ALLOW_GEMINI_ANSWER is False
+    app_mod.allow_answer_model()
+    assert config.ALLOW_GEMINI_ANSWER is True and config.ALLOW_NVIDIA_ANSWER is False
+    monkeypatch.setattr(config, "ALLOW_GEMINI_ANSWER", False)
+    monkeypatch.setattr(config, "APP_ANSWER_MODEL", "claude-haiku-5-5")
+    app_mod.allow_answer_model()
+    assert config.ALLOW_GEMINI_ANSWER is False
     with _client() as c:
-        evs = _events(c.get("/ask/stream", params={"question": "Q"}).text)
-    assert evs[-1][0] == "error" and evs[-1][1]["title"] == "The answer model is not set up"
+        assert c.get("/health").json()["gemini_quota"] is None
 
 
 def test_haiku_and_groq_errors_never_switch_models():

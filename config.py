@@ -9,6 +9,11 @@ import os
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
+try:                                        # before the first setting is read; .env.example lists them all
+    from dotenv import load_dotenv
+    load_dotenv(PROJECT_DIR / ".env")
+except ImportError:
+    pass
 DATA_DIR = Path(os.environ.get("ICAI_DATA_DIR", PROJECT_DIR / "data"))
 
 # Corpus roots: folders that contain a "CA Final" or "CA Inter" folder (or are one).
@@ -69,7 +74,7 @@ FINAL_K = 12                    # chunks per answer, the same for every single-s
 # rejects a request whose prompt plus expected output passes 8,000 tokens/minute, so the
 # lowest-ranked sources are dropped until the prompt fits. Same budget for every system.
 PROMPT_TOKEN_BUDGET = 6000
-# Haiku answers have no tokens-per-minute squeeze: the budget covers the sources only (cl100k
+# Haiku, Gemini and NVIDIA answers have no such squeeze: the budget covers the sources only (cl100k
 # tokens); the system prompt and the question come on top. The 6,000 total stays for the others.
 HAIKU_SOURCE_TOKEN_BUDGET = 12_000
 # Groq counts prompt + max_tokens against tokens-per-minute: max_tokens is shrunk so the
@@ -87,20 +92,21 @@ RETRY_OUTPUT_TOKENS = 5000      # a truncated answer is retried with sources tri
                                 # (q23 ran out of output in reasoning even at 4,096)
 
 # --- LLM (Groq, OpenAI-compatible) -------------------------------------------
-try:
-    from dotenv import load_dotenv
-    load_dotenv(PROJECT_DIR / ".env")
-except ImportError:
-    pass
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1")
 LLM_API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")
 GEMINI_BASE_URL = os.environ.get("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 # Gemini and NVIDIA models are refused by llm.chat unless their flag is set, and then only for the answer
-# role. Set by answer_model_test.py for its own process; off everywhere else.
+# role. app.py (for APP_ANSWER_MODEL) and answer_model_test.py set it for their own process; evaluation
+# runs leave it off.
 ALLOW_GEMINI_ANSWER = os.environ.get("ALLOW_GEMINI_ANSWER", "0") == "1"
 ALLOW_NVIDIA_ANSWER = os.environ.get("ALLOW_NVIDIA_ANSWER", "0") == "1"
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+# Gemini's thinking cannot be turned off and counts as output, so an answer gets at least this much room.
+GEMINI_MIN_MAX_TOKENS = 16_000
+# Free tier: requests per day and model, reset at midnight Pacific time. llm.py counts this project's own
+# calls in GEMINI_USAGE; the app shows the count.
+GEMINI_DAILY_LIMIT = int(os.environ.get("GEMINI_DAILY_LIMIT", "20"))
+GEMINI_USAGE = DATA_DIR / "gemini_usage.json"
 NVIDIA_BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
 NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "")
 NVIDIA_TIMEOUT_S = 600
@@ -162,16 +168,16 @@ HAIKU_JSON_ROLES = ("plan", "sufficiency", "router", "judge")
 # ANSWER_PROMPT=v2 adds two rules to the answer prompt (compute in full; cite only source facts).
 # v3 = rules/rates/thresholds from the sources only, arithmetic always completed (answer.SYSTEM_V3).
 # v4 = v3 + calculator (calc.py) + method templates (templates.py) + checklist (answer.SYSTEM_V4).
-# Opt-in so the unfinished NVIDIA runs keep the prompt they started with; recorded in run_config.
-ANSWER_PROMPT = os.environ.get("ANSWER_PROMPT", "v1")
-# Model per role. The provider follows from the model name (llm.provider_of): "gemini-*" is
-# Gemini, everything else Groq. eval.py records provider + model for every role per run.
-LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")                 # answer
+# v3 is the default and the one the README's evaluation used; recorded in run_config.
+ANSWER_PROMPT = os.environ.get("ANSWER_PROMPT", "v3")
+# Model per role. The provider follows from the model name (llm.provider_of). The defaults are the ones the
+# README's evaluation used. eval.py records provider + model for every role per run.
+LLM_MODEL = os.environ.get("LLM_MODEL", HAIKU_MODEL)                 # answer in eval runs; the app: APP_ANSWER_MODEL
 # answer model of the agent and wide paths (everything but the baseline / narrow route), for a bigger model there
 HARD_LLM_MODEL = os.environ.get("HARD_LLM_MODEL") or LLM_MODEL
-PLANNER_MODEL = os.environ.get("PLANNER_MODEL", "allam-2-7b")                  # Phase 4/5 planner
-SUFFICIENCY_MODEL = os.environ.get("SUFFICIENCY_MODEL", "qwen/qwen3.8-27b")     # Phase 5 check
-JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "openai/gpt-oss-20b")              # Groq, fixed for all runs
+PLANNER_MODEL = os.environ.get("PLANNER_MODEL", HAIKU_MODEL)         # Phase 4/5 planner and the router
+SUFFICIENCY_MODEL = os.environ.get("SUFFICIENCY_MODEL", HAIKU_MODEL)  # Phase 5 check
+JUDGE_MODEL = os.environ.get("JUDGE_MODEL", HAIKU_MODEL)             # fixed for all runs
 # One reasoning effort for every phase (baseline answer, planner, sufficiency check, final
 # answer), so phase-to-phase gains are not partly an effort change. eval.py records it and
 # refuses to resume a run under a different value.
@@ -180,10 +186,15 @@ JUDGE_REASONING_EFFORT = "low"
 
 # --- App (app.py) ----------------------------------------------------------
 APP_SYSTEM = os.environ.get("SYSTEM", "phase5")       # baseline | phase4 | phase5
+# Writes the final answer on every route (wide mode excepted). A Gemini or NVIDIA model gets one try of at
+# most APP_ANSWER_TIMEOUT_S; on any error Haiku answers instead. claude-haiku-5-5 here: Haiku only.
+APP_ANSWER_MODEL = os.environ.get("APP_ANSWER_MODEL", "gemini-helium")
+APP_ANSWER_TIMEOUT_S = float(os.environ.get("APP_ANSWER_TIMEOUT_S", "120"))
 APP_SNIPPET_CHARS = 600                               # source text shown when a citation chip opens
 ROUTER_REASONING_EFFORT = "low"     # route(): one small JSON {route, concepts}
 ROUTER_MAX_TOKENS = 4000            # below the NVIDIA floor on purpose; a cut reply retries once with it
-# app: route each question: narrow -> baseline, compositional / chain -> SYSTEM, wide -> wide.py. ROUTER=0: always SYSTEM.
+# app: route each question: narrow -> baseline, everything else -> SYSTEM (wide.py only with the page's
+# wide-mode checkbox). ROUTER=0: always SYSTEM.
 APP_ROUTER = os.environ.get("ROUTER", "1") == "1"
 
 # --- Wide questions (wide.py) ----------------------------------------------

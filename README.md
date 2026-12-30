@@ -17,11 +17,12 @@ Single-shot hybrid RAG (retrieve once with the whole question, answer once) hand
 ```mermaid
 flowchart TD
     Q[Question] --> RT{Router LLM}
+    Q -. wide-mode checkbox .-> WD
     RT -- narrow --> N[One hybrid search<br/>top 12 chunks]
     N --> A
-    RT -- wide --> WD[wide.py: breadth search,<br/>each chapter asked about its own concept,<br/>extracts combined into one answer]
+    WD[wide.py on Haiku: breadth search,<br/>each chapter asked about its own concept,<br/>extracts combined into one answer]
     WD --> C
-    RT -- compositional / chain --> P[Planner LLM<br/>1-4 sub-questions<br/>+ level / subject / framework filters]
+    RT -- compositional / chain / wide --> P[Planner LLM<br/>1-4 sub-questions<br/>+ level / subject / framework filters]
     P --> R1[Hybrid retrieval per sub-question]
     subgraph Retrieval [Hybrid retrieval, local GPU]
         B[BM25<br/>pipe-free text] --> F[RRF fusion]
@@ -35,7 +36,9 @@ flowchart TD
     G -- nothing new --> W[Rewrite in technical terms<br/>and retrieve again]
     G --> M
     W --> M
-    S -- covered or 3 hops --> A[Answer LLM<br/>numbered sources, cite every claim]
+    S -- covered or 3 hops --> A[Gemini Helium, one call<br/>numbered sources, cite every claim]
+    A -. any error, or no reply in 120 s .-> AH[Claude Haiku answers<br/>from the same sources]
+    AH --> C
     A --> C[Citation mapping<br/>n -> level / paper / chapter / para]
     C --> V[Grounding check<br/>every section / standard in the answer<br/>must be in a cited chunk]
     V --> O[Answer + citations<br/>+ Unverified reference warnings]
@@ -49,7 +52,7 @@ flowchart TD
 | 4. Decomposition agent | `agent.py` | Planner with filters, retrieval per sub-question, merge |
 | 5. Reference graph + sufficiency loop | `refs.py`, `agent.py` | At most 3 hops: follow cited sections and standards, else rewrite the query |
 | 6. Citations, grounding, app | `answer.py`, `app.py`, `static/index.html` | Unverified-reference check, FastAPI with live progress (SSE), single-page UI |
-| Router and wide questions | `agent.py` (router), `wide.py` | A small router call labels each question. Narrow questions take the Phase 2 baseline, compositional and chain questions Phase 5, wide ones (the same concept across 3 or more frameworks, laws or standards) a map-reduce path: find documents for every concept, ask each document only about its own concept, combine the extracts, and report which documents were used |
+| Router and wide questions | `agent.py` (router), `wide.py` | A small router call labels each question. In the app, narrow questions take the Phase 2 baseline and all others Phase 5. The page's wide-mode checkbox forces the map-reduce path instead, for one concept across 3 or more frameworks, laws or standards (the evaluation's "routed" rows send wide questions there on their own): find documents for every concept, ask each document only about its own concept, combine the extracts, and report which documents were used |
 
 ## Corpus
 
@@ -76,18 +79,14 @@ python -m venv .venv
 
 Tesseract is needed only for ingest (OCR of scanned pages), at `C:\Program Files\Tesseract-OCR` or wherever `TESSERACT_CMD` points.
 
-**2. API keys.** Put them in `.env`, which is gitignored. You only need the key for the provider the models in step 4 use:
+**2. API keys.** Copy `.env.example` to `.env` (gitignored) and fill in two keys. The file lists every other setting with its default.
 
 ```
-GROQ_API_KEY=...
-ANTHROPIC_API_KEY=...    # the evaluation below runs on claude-haiku-5-5
-NVIDIA_API_KEY=...
-OPENROUTER_API_KEY=...   # optional
-MISTRAL_API_KEY=...      # optional
-GEMINI_API_KEY=...       # optional
+GEMINI_API_KEY=...       # writes the final answer; without it Claude Haiku answers
+ANTHROPIC_API_KEY=...    # Claude Haiku: router, planner, sufficiency check, fallback answers
 ```
 
-**3. Build the data and indexes**, once. The corpus defaults to the two unzipped Drive downloads in `~/Downloads`; to use other folders, set `ICAI_CORPUS_ROOTS` (separated by `;`).
+**3. Build the data and indexes**, once. The ICAI PDFs are not in this repository: get the "CA Final" and "CA Inter" folders of the corpus and unzip them, keeping their folder structure (`CA Final/Financial Reporting/Chapter 13/Chapter 13 Unit 2.pdf`), which is where level, paper and chapter come from. The default location is the two unzipped Drive downloads in `~/Downloads`; for other folders set `ICAI_CORPUS_ROOTS` in `.env` (separated by `;` on Windows). The first run also downloads the two retrieval models from Hugging Face (about 4.5 GB).
 
 ```bash
 .venv/Scripts/python ingest.py          # 244 PDFs -> data/pages.jsonl   (~50 s)
@@ -97,48 +96,50 @@ GEMINI_API_KEY=...       # optional
 .venv/Scripts/python refs.py            # reference graph: data/refs.jsonl, data/refs_index.json
 ```
 
-**4. Run the app.** These settings in `.env` are the ones the evaluation used. The code's own defaults are free Groq models, which were not evaluated here:
-
-```
-LLM_MODEL=claude-haiku-5-5
-PLANNER_MODEL=claude-haiku-5-5
-SUFFICIENCY_MODEL=claude-haiku-5-5
-ANSWER_PROMPT=v3
-HAIKU_SPEND_CAP_USD=5      # total over the life of data/haiku_spend.json; calls stop when it is reached (default 2)
-```
+**4. Run the app.** One command serves the page and the API:
 
 ```bash
 .venv/Scripts/python -m uvicorn app:app --port 8000
 # open http://localhost:8000
 ```
 
-Environment settings:
+Who does what: **Gemini Helium writes the final answer** on every route, in one call. The router, planner and sufficiency check run on Claude Haiku 5.5. If Gemini fails in any way (daily limit, 503, no reply within 120 seconds, bad key, empty or cut-off answer), Haiku answers from the same sources. The page says who answered and why, and its footer counts today's Gemini calls. Google's free tier allows 20 a day and resets at midnight Pacific time; the count covers this project's own calls. Gemini's answers get one extra prompt rule, no LaTeX, and `plain_text.py` turns any formula that still arrives as LaTeX into plain text.
+
+On Gemini's free tier, Google may use the questions and the study-material excerpts sent with them to improve its products. Use a paid key, or set `APP_ANSWER_MODEL=claude-haiku-5-5`, if that is not acceptable.
+
+Environment settings (the main ones; `.env.example` has all of them):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SYSTEM` | `phase5` | `baseline`, `phase4` or `phase5` |
 | `REASONING_EFFORT` | `medium` | the effort used for every LLM role |
-| `ROUTER` | `1` | Routes each question: narrow to the baseline, compositional / chain to `SYSTEM`, wide to `wide.py`. `0` sends everything to `SYSTEM`. The page's wide-mode checkbox forces the wide path either way |
-| `LLM_MODEL`, `PLANNER_MODEL`, `SUFFICIENCY_MODEL` | Groq models (`config.py`) | e.g. `claude-haiku-5-5` for all three; the provider follows from the model name |
-| `HARD_LLM_MODEL` | same as `LLM_MODEL` | Answer model for every route except narrow (see Upgrade path) |
-| `ANSWER_PROMPT` | `v1` | Answer prompt version; the evaluation uses `v3` |
+| `APP_ANSWER_MODEL` | `gemini-helium` | Writes the final answer in the app. `claude-haiku-5-5`: no Gemini at all |
+| `APP_ANSWER_TIMEOUT_S` | `120` | No reply after this many seconds: Haiku answers |
+| `GEMINI_DAILY_LIMIT` | `20` | The limit the footer shows; `0` for a paid key |
+| `HAIKU_SPEND_CAP_USD` | `2.0` | Total Anthropic spend over the life of `data/haiku_spend.json`. Calls stop when it is reached |
+| `ROUTER` | `1` | Routes each question: narrow to the baseline, everything else to `SYSTEM`. `0` sends everything to `SYSTEM`. The page's wide-mode checkbox forces `wide.py` either way; that path runs on Haiku alone |
+| `PLANNER_MODEL`, `SUFFICIENCY_MODEL` | `claude-haiku-5-5` | The planner's model also routes. The provider follows from the model name |
+| `LLM_MODEL`, `HARD_LLM_MODEL`, `JUDGE_MODEL` | `claude-haiku-5-5` | Evaluation runs only: answer model, answer model for every route except narrow, judge |
+| `ANSWER_PROMPT` | `v3` | Answer prompt version |
 
 API:
 
-- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, source, chunk_id, snippet}], unverified_refs, coverage, trace, seconds, fallback}`. `source` is the label in parts: `{level, subject, chapter_unit, para}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`; two sources with the same label get `(part 1)`, `(part 2)`.
-- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `routing`, `route`, `planning`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error` (`title` and `hint` in plain words, `message` with the technical detail). A wide question streams `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and its payload carries `coverage`: the documents used and those found but not used, with the reason.
-- `GET /health`.
+- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, source, chunk_id, snippet}], unverified_refs, coverage, trace, seconds, fallback, answered_by}`. `answered_by` is `{model, name}`; `fallback` is null, or `{from, to, reason}` when Haiku had to step in. `source` is the label in parts: `{level, subject, chapter_unit, para}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`; two sources with the same label get `(part 1)`, `(part 2)`.
+- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `routing`, `route`, `planning`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error` (`title` and `hint` in plain words, `message` with the technical detail). `fallback` comes in between when Haiku takes over. With wide mode on, the stream has `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and the payload carries `coverage`: the documents used and those found but not used, with the reason.
+- `GET /health` returns the system, the model per role and `gemini_quota`: `{model, used, limit, resets_at}`.
 
-When the answer model is a Gemini or NVIDIA model that is at its limit, down or not allowed for that call, the app lets Claude Haiku 5.5 answer instead: the payload's `fallback` says `{from, to, reason}` and the page shows a notice. Evaluation runs never do this; there the error stops the run.
+The Haiku fallback exists only in the app. In an evaluation run an error stops the run, so its results never mix models.
 
-`python ui_screenshots.py` checks the page in Chrome with a fake LLM and sample text (no model, no API call) and saves screenshots in `docs/screenshots/`.
+`python ui_screenshots.py` checks the page in Chrome with a fake LLM and sample text (no model, no API call) and saves screenshots in `docs/screenshots/`. It needs Google Chrome.
 
 The retrieval models load once at startup. Questions run one at a time, because they share the GPU.
 
 **5. Tests and eval.**
 
 ```bash
-.venv/Scripts/python -m pytest tests           # no LLM calls, no models
+.venv/Scripts/python -m pytest tests           # no LLM calls, no models, no data files
+
+# the eval sets hold ICAI text, so they are not in this repository (data/eval/); these commands need them
 .venv/Scripts/python eval.py --system baseline --name baseline
 .venv/Scripts/python eval.py --system phase5 --retrieval-only --name phase5-retrieval
 .venv/Scripts/python eval.py --derive-phase4 phase5-retrieval phase4
@@ -146,7 +147,31 @@ The retrieval models load once at startup. Questions run one at a time, because 
 .venv/Scripts/python make_report.py            # rewrites the Evaluation section below
 ```
 
+## Models tried
+
+The same questions, the same retrieved chunks and the same answer prompt went to each model; only the answer model changes (Sonnet and Nemotron also got one line asking for no LaTeX). Claude Haiku 5.5 judged every answer.
+
+| Answer model | Questions | Correctness | Haiku on the same questions | Citation precision (Haiku) | Seconds per answer | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Claude Haiku 5.5**, thinking off | all 69 | 0.70 | | 0.81 | 28 for the whole question | The full evaluation below. Cheap ($0.006 per question with judging) and fast |
+| **Gemini Helium** | 20 of all types | **0.80** | 0.59 | 0.84 (0.78) | 42 (10 to 97) | Better on 10, equal on 9, worse on 1. LaTeX in 6 of 20 answers |
+| Claude Sonnet 5.5, thinking off | 6 hard | 0.33 | 0.25 | 0.86 (0.60) | not measured (batch) | Helium scored 0.58 on these 6. One answer was cut off, one had no citations |
+| Gemini 3.8 Flash | 5 hard | 0.40 | 0.20 | 0.74 (0.60) | 202 | Helium scored 0.60 on these 5, in 55 seconds each |
+| NVIDIA Nemotron 3.5 Super 120B | 15 | 0.40 | 0.60 | 0.80 (0.74, 11 questions) | 146, on 11 questions | Only 8 usable answers (0.75 on those): 4 questions stalled, 3 replies came back empty |
+
+**Caveats**
+
+- **Small, chosen subsets.** The 20 questions were picked to cover every type, and the 5 and 6 are the ones Haiku did badly on, so Haiku's own score there is low by selection. One question moves a 5-question average by up to 0.20. Rows with different questions cannot be compared with each other.
+- **Thinking differs.** Haiku and Sonnet ran with thinking off, Sonnet with at most 2,500 output tokens. Gemini and Nemotron think before they answer, and that cannot be turned off for Gemini; both had up to 16,000 tokens. Part of Helium's lead may come from that.
+- **The judge is Haiku**, a smaller model than those it judges here, and it also judges its own answers. Each model answered once.
+- **Free tiers.** Gemini Helium and 3.8 Flash allow 20 requests a day each, and 503 "high demand" errors are common; Google may use free-tier content to improve its products. NVIDIA's free endpoint stalls. At paid prices a Helium answer costs about $0.05, about eight times a whole Haiku question.
+- **The app differs a little from this test.** It adds a "no LaTeX" rule to Gemini's prompt, and it gives narrow questions the baseline's chunks. Neither was scored.
+
+**Conclusion.** Retrieval is solid: 0.90 recall at 12 chunks over all 69 questions. The answer model is the bottleneck: on identical chunks a stronger one lifts correctness from 0.59 to 0.80. The demo therefore uses Gemini Helium by default, with Claude Haiku as the fallback.
+
 ## Evaluation
+
+These runs use Claude Haiku 5.5 for every role, the answer included. The app's default answer model, Gemini Helium, was tested only on the 20 questions above.
 
 <!-- EVAL:START -->
 
@@ -380,17 +405,18 @@ Tried and left out: a calculator, worked-example templates and a per-sub-questio
 
 - **Income-tax Act 2025 vs 1961.** The CA Inter Income-tax study material follows the Income-tax Act, 2025 (new section numbers, "tax year"). Every Suggested Answer and MTP (May 24 to May 26) follows the Income-tax Act, 1961. The 3 eval questions affected (q01, q09, q27) are tagged `act_mismatch`, and every metric is reported with and without them. The material has no old-to-new crosswalk: there are only 6 inline mentions, covering 5 sections, so none is built.
 - **Two truncated source PDFs.** `FR Ch 13 Unit 2` and `FM Ch 9 Unit 3` are one-page PDFs whose other pages were removed from the file; OCR cannot recover them. Download them again from the ICAI BoS site.
-- **Method errors by the small model.** Claude Haiku 5.5 mostly gets its sums right but picks the wrong step or figure in long problems: correctness on numerical questions is 0.62 with Phase 5 and 0.44 with the baseline. A calculator does not fix this (see "What we tried").
+- **Method errors by the small model.** This is why the app lets Gemini Helium answer; it still applies when Haiku steps in. Claude Haiku 5.5 mostly gets its sums right but picks the wrong step or figure in long problems: correctness on numerical questions is 0.62 with Phase 5 and 0.44 with the baseline. A calculator does not fix this (see "What we tried").
 - **The judge is the same small model.** Haiku grades Haiku's answers, so the scores can be too kind or too harsh. Treat them as a comparison between systems, not as exam marks.
 - **One run per system, small sets.** 50 CA Inter questions, 11 CA Final and 8 wide. Small differences are noise. The lead of the routed system over Phase 5 is far below what one more run could change.
 - **CA Final.** The baseline scored higher than Phase 5 there (0.91 against 0.77 on 11 questions). Both found every gold chapter, so the extra retrieval had nothing to add. The router does not catch this: it sent all 11 to Phase 5.
 - **Multi-hop recall.** Phase 5 does not beat the baseline here (0.64 against 0.68 on 7 questions), and no system finds all documents for most questions that need 3 or more.
 - **Wide answers vary.** The router words its own search concepts, so two runs of one question can read different chapters. In a live test one answer said the material has nothing on the income-tax treatment of leases, although it does; the next run of the same question covered it.
 - **Two-column tables.** Some tables are flattened when the PDF is read, and the model can mix up the columns. In a live test it attached the private-company quorum (two members) to public companies, next to the correct figures.
-- **Latency.** On Haiku 5.5 a baseline question takes about 10 seconds, Phase 5 about 26 and a wide question about 52. On NVIDIA's free endpoint Phase 5 took about 6 minutes.
+- **Latency.** In the app, Gemini Helium's answer alone took 42 seconds on average, up to 97; the search before it comes on top. On Haiku 5.5 a baseline question takes about 10 seconds, Phase 5 about 26 and a wide question about 52. On NVIDIA's free endpoint Phase 5 took about 6 minutes.
 
 ## Upgrade path
 
-The errors that remain are mostly method errors in hard questions, so the next thing to try is a bigger answer model on the hard routes only. Set `HARD_LLM_MODEL` to it: compositional, chain and wide questions then get their final answer from that model, while narrow questions, the planner, the sufficiency check and the router stay on the small one. `eval.py` records the model in the run's config, so the same questions can be rerun and compared.
-
-For the providers in `llm.py` other than Anthropic this is only a config change. Gemini and NVIDIA models also need `ALLOW_GEMINI_ANSWER=1` or `ALLOW_NVIDIA_ANSWER=1`: they are refused by default, and even then allowed only for the answer step. The final answer of a wide question is a different step, so for those two providers the app uses Haiku there. For a bigger Claude model, `llm.py` also has to be changed: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.
+- **Pay for Gemini Helium.** The free 20 answers a day are the app's main limit. With a paid key set `GEMINI_DAILY_LIMIT=0`; nothing else changes.
+- **Try another answer model.** Set `APP_ANSWER_MODEL` for the app. For an evaluation run set `LLM_MODEL` (or `HARD_LLM_MODEL`, which leaves narrow questions on `LLM_MODEL`), and for Gemini or NVIDIA also `ALLOW_GEMINI_ANSWER=1` or `ALLOW_NVIDIA_ANSWER=1`: `llm.py` refuses both by default, and allows them for the answer step only. `eval.py` records the models in the run's config.
+- **Run all 69 questions on Helium.** The 20-question result is promising but small. The free tier needs four days for it.
+- **A bigger Claude model** needs a change in `llm.py`: it refuses every Claude model except Haiku 5.5 on purpose, and its spend cap uses Haiku's prices.

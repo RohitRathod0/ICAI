@@ -60,6 +60,7 @@ ANSWER = """**The two frameworks differ: AS 14 writes goodwill off over time, wh
 
 1. Under AS 14, spread the goodwill over five years [1]:
    - Rs. 50 lakh / 5 = **Rs. 10 lakh a year**
+   - Share of the goodwill: $\\frac{10}{50} \\times 100 = \\mathbf{20\\%}$
 2. Under Ind AS 103 there is no yearly charge. A loss is booked only if the impairment test shows one [2].
 
 ### Conclusion
@@ -86,7 +87,7 @@ class FakeRetriever:
 
 
 class FakeLLM:
-    """mode: "ok", "gemini_limit" (the answer model is Gemini at its daily limit) or "error"."""
+    """mode: "ok" (Gemini answers), "gemini_limit" (it is at its daily limit, Haiku answers) or "error"."""
     mode = "ok"
     checks = 0
 
@@ -104,7 +105,7 @@ class FakeLLM:
             text = json.dumps({"sub_questions": [{"i": 1, "covered": True}, miss]})
         elif self.mode == "error":
             raise llm.HaikuStop("Haiku API error (answer): APIConnectionError: Connection error.")
-        elif str(model).startswith("gemini"):
+        elif self.mode == "gemini_limit" and str(model).startswith("gemini"):
             raise llm.DailyLimitError("Gemini daily quota used up")
         else:
             time.sleep(1.2)          # long enough to see the running state
@@ -116,6 +117,9 @@ def start_app(fake: FakeLLM) -> tuple[uvicorn.Server, str]:
     def no_client(*a, **kw):
         raise AssertionError("ui_screenshots.py must never build a real LLM client")
     llm.chat, llm.client, llm._haiku_client = fake, no_client, no_client
+    llm.gemini_quota = lambda model: {"model": model, "used": 20 if fake.mode == "gemini_limit" else 6, "limit": 20,
+                                      "resets_at": "2027-01-01T00:00:00-08:00"}
+    config.APP_ANSWER_MODEL = "gemini-helium"
     refs.nodes_of = lambda ids: []
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -147,6 +151,7 @@ def run(out: Path, channel: str) -> list[Path]:
             page.on("console", lambda m: problems.append(f"console: {m.text}") if m.type == "error" else None)
             page.on("request", lambda r: None if r.url.startswith((url, "data:")) else problems.append(f"outside request: {r.url}"))
             page.goto(url)
+            page.wait_for_selector("#quota", state="visible")
             return page
 
         def shot(page, name, full=True):
@@ -173,6 +178,10 @@ def run(out: Path, channel: str) -> list[Path]:
             ask(page)
             chips = page.locator("#answer .chip")
             expect(not page.locator(".note").count(), f"{size}: unexpected notice on a clean answer")
+            expect(page.inner_text("#by") == "Answered by: Gemini Helium", f"{size}: wrong 'answered by'")
+            expect("6 of 20 used" in page.inner_text("#quota"), f"{size}: no Gemini count in the footer")
+            body = page.inner_text("#answer")
+            expect("10/50 × 100 = 20%" in body and "\\" not in body and "$" not in body, f"{size}: LaTeX on the page")
             expect(chips.count() == 7, f"{size}: {chips.count()} chips, expected 7")
             for i in range(chips.count()):                       # every chip opens and closes its source
                 chips.nth(i).click()
@@ -200,15 +209,17 @@ def run(out: Path, channel: str) -> list[Path]:
         expect(page.inner_text("#theme") == "Dark mode", "the chosen theme was not kept after a reload")
         page.context.close()
 
-        config.HARD_LLM_MODEL, fake.mode = "gemini-helium", "gemini_limit"
+        fake.mode = "gemini_limit"
         page = new_page(DESKTOP)
         ask(page)
-        expect("Answered by Haiku" in page.inner_text("#notices"), "no fallback notice")
+        expect("Haiku stepped in" in page.inner_text("#notices"), "no fallback notice")
+        expect(page.inner_text("#by") == "Answered by: Claude Haiku", "fallback: wrong 'answered by'")
+        expect("20 of 20 used" in page.inner_text("#quota"), "fallback: the footer does not show the used-up quota")
         expect(not page.is_visible("#errorCard"), "fallback shown as an error")
         shot(page, "desktop-haiku-fallback", full=False)
         page.context.close()
 
-        config.HARD_LLM_MODEL, fake.mode = config.LLM_MODEL, "error"
+        fake.mode = "error"
         page = new_page(MOBILE)
         ask(page, "#errorCard")
         shot(page, "mobile-error", full=False)

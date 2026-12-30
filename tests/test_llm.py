@@ -28,11 +28,14 @@ def _client(errors):
     return fake, calls
 
 
+GROQ = "openai/gpt-oss-120b"
+
+
 def test_tpm_413_waits_and_retries(monkeypatch):
     fake, calls = _client([FakeErr(413, "Request too large ... on tokens per minute (TPM): Limit 8000")])
     monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
     monkeypatch.setattr(llm.time, "sleep", lambda s: None)
-    assert llm.chat([{"role": "user", "content": "hi"}])["text"] == "ok"
+    assert llm.chat([{"role": "user", "content": "hi"}], model=GROQ)["text"] == "ok"
     assert len(calls) == 2
 
 
@@ -41,7 +44,7 @@ def test_other_413_raises(monkeypatch):
     monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
     monkeypatch.setattr(llm.time, "sleep", lambda s: None)
     with pytest.raises(FakeErr):
-        llm.chat([{"role": "user", "content": "hi"}])
+        llm.chat([{"role": "user", "content": "hi"}], model=GROQ)
 
 
 def test_tpm_413_gives_up_after_two_waits(monkeypatch):
@@ -50,7 +53,7 @@ def test_tpm_413_gives_up_after_two_waits(monkeypatch):
     monkeypatch.setattr(llm, "client", lambda provider="groq": fake)
     monkeypatch.setattr(llm.time, "sleep", lambda s: None)
     with pytest.raises(FakeErr):
-        llm.chat([{"role": "user", "content": "hi"}])
+        llm.chat([{"role": "user", "content": "hi"}], model=GROQ)
     assert len(calls) == 3
 
 
