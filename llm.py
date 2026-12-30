@@ -419,6 +419,47 @@ def _chat_haiku(messages: list[dict], model: str, json_mode: bool, effort: str, 
     return out
 
 
+# ---------------------------------------------------------------------------- Sonnet (one batch test)
+def _sonnet_params(messages: list[dict], effort: str) -> dict:
+    if not config.ALLOW_SONNET_BATCH:
+        raise HaikuStop(f"Refusing Claude model {config.SONNET_MODEL}: only {config.HAIKU_MODEL} is allowed "
+                        "(ALLOW_SONNET_BATCH is off)")
+    # Sonnet 5.5 rejects thinking "disabled"; "between_tools" is its off setting (no thinking before the reply)
+    return {"model": config.SONNET_MODEL, "system": "\n\n".join(m["content"] for m in messages if m["role"] == "system"),
+            "messages": [m for m in messages if m["role"] != "system"],
+            "thinking": {"type": "between_tools"}, "output_config": {"effort": effort}}
+
+
+def sonnet_count(messages: list[dict], effort: str) -> int:
+    """Exact input tokens of one request (count_tokens: free)."""
+    return _haiku_client().messages.count_tokens(**_sonnet_params(messages, effort)).input_tokens
+
+
+def sonnet_batch_cost(input_tokens: int, output_tokens: int) -> float:
+    return input_tokens * config.SONNET_BATCH_PRICE_IN + output_tokens * config.SONNET_BATCH_PRICE_OUT
+
+
+def sonnet_batch_submit(requests: dict[str, list[dict]], effort: str, worst_usd: float, reserve_usd: float) -> str:
+    """Submit one batch {custom_id: messages}; returns its id. worst_usd goes into the ledger first, so no
+    other process can spend it; sonnet_batch_settle corrects it to the real cost. reserve_usd: for the judge."""
+    params = [{"custom_id": k, "params": {**_sonnet_params(m, effort), "max_tokens": config.SONNET_BATCH_MAX_TOKENS}}
+              for k, m in requests.items()]
+    spent = haiku_spent()
+    if spent + worst_usd + reserve_usd > config.HAIKU_SPEND_CAP_USD:
+        raise HaikuStop(f"Spend cap: ${spent:.4f} spent + ${worst_usd:.4f} batch + ${reserve_usd:.4f} judge "
+                        f"> ${config.HAIKU_SPEND_CAP_USD:.2f}")
+    _record_haiku({"role": "answer-batch-reserved", "model": config.SONNET_MODEL}, worst_usd)
+    return _haiku_client().messages.batches.create(requests=params).id
+
+
+def sonnet_batch_settle(reserved_usd: float, input_tokens: int, output_tokens: int) -> float:
+    """Replace the reserved cost by the real one from the usage blocks; returns the real cost."""
+    usd = sonnet_batch_cost(input_tokens, output_tokens)
+    _record_haiku({"role": "answer-batch-settled", "model": config.SONNET_MODEL, "input_tokens": input_tokens,
+                   "output_tokens": output_tokens, "reserved_usd": round(reserved_usd, 6)}, usd - reserved_usd)
+    return usd
+
+
 def _haiku_text(resp) -> str:
     return "".join(getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text")
 

@@ -8,6 +8,13 @@ costs another answer call, and a daily limit stops the run cleanly: run the same
     ANSWER_PROMPT=v3 JUDGE_MODEL=claude-haiku-5-5 python answer_model_test.py answer --model gemini-helium
     ... answer_model_test.py judge  --model gemini-helium
     ... answer_model_test.py report --model gemini-helium
+
+claude-sonnet-5-5 runs as ONE Message Batch instead of the answer stage (thinking off, at most 2,500 output tokens):
+
+    ANSWER_PROMPT=v3 HAIKU_SPEND_CAP_USD=1.80 python answer_model_test.py batch-count   (exact tokens, worst-case cost)
+    ... batch-submit   (counts again, refuses above the cap, refuses a second batch)
+    ... batch-collect  (waits, saves the answers, books the real cost)
+    ... judge --model claude-sonnet-5-5, then compare
 """
 from __future__ import annotations
 
@@ -236,14 +243,123 @@ def report(model: str) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- Sonnet, one batch
+BATCH_QIDS = "q32 q24 q14 q46 q51 q23".split()
+JUDGE_CALL_WORST = 15_000 * config.HAIKU_PRICE_IN + 1000 * config.HAIKU_PRICE_OUT    # prompt of 12 sources + full reply
+JUDGE_RESERVE_USD = 2 * len(BATCH_QIDS) * 1.5 * JUDGE_CALL_WORST                     # 2 calls each, half of them retried
+
+
+def batch_requests(qids: list[str] = BATCH_QIDS) -> dict[str, list[dict]]:
+    if config.ANSWER_PROMPT != "v3":
+        raise SystemExit("Set ANSWER_PROMPT=v3: the saved Haiku answers used it")
+    from index import load_chunks
+
+    config.ALLOW_SONNET_BATCH = True                    # this process only
+    items, rows = saved()
+    chunks = {c["chunk_id"]: c for c in load_chunks()}
+    return {q: messages_for(items[q]["question"], [chunks[c] for c in rows[q]["sources_sent"]], NO_LATEX) for q in qids}
+
+
+def batch_count(requests: dict[str, list[dict]]) -> float:
+    """Print exact input tokens and the projected spend; returns the batch's worst-case cost."""
+    counts = {q: llm.sonnet_count(m, config.REASONING_EFFORT) for q, m in requests.items()}
+    total = sum(counts.values())
+    worst = llm.sonnet_batch_cost(total, len(requests) * config.SONNET_BATCH_MAX_TOKENS)
+    spent = llm.haiku_spent()
+    print("input tokens: " + ", ".join(f"{q} {n}" for q, n in counts.items()) + f" = {total}")
+    print(f"spent ${spent:.4f} + worst-case batch ${worst:.4f} + judge reserve ${JUDGE_RESERVE_USD:.4f} = "
+          f"${spent + worst + JUDGE_RESERVE_USD:.4f} (cap ${config.HAIKU_SPEND_CAP_USD:.2f})")
+    return worst
+
+
+def batch_submit() -> None:
+    state = OUT / f"{config.SONNET_MODEL}.batch.json"
+    if state.exists():                                  # also after a submit that failed half-way: look before retrying
+        raise SystemExit(f"{state.name} exists: this test was already submitted. Not submitting again.")
+    requests = batch_requests()
+    worst = batch_count(requests)
+    if llm.haiku_spent() + worst + JUDGE_RESERVE_USD > config.HAIKU_SPEND_CAP_USD:
+        raise SystemExit("STOP: the projected spend is above the cap. Nothing was submitted.")
+    OUT.mkdir(parents=True, exist_ok=True)
+    rec = {"id": None, "reserved_usd": worst, "qids": list(requests), "settled": False}
+    state.write_text(json.dumps(rec), encoding="utf-8")
+    rec["id"] = llm.sonnet_batch_submit(requests, config.REASONING_EFFORT, worst, JUDGE_RESERVE_USD)
+    state.write_text(json.dumps(rec), encoding="utf-8")
+    print(f"submitted {rec['id']} ({len(requests)} requests)")
+
+
+def batch_collect(poll_s: float = 20.0) -> None:
+    from index import load_chunks
+
+    state = OUT / f"{config.SONNET_MODEL}.batch.json"
+    rec = json.loads(state.read_text(encoding="utf-8"))
+    if rec["settled"]:
+        raise SystemExit("already collected")
+    batches = llm._haiku_client().messages.batches
+    while (b := batches.retrieve(rec["id"])).processing_status != "ended":
+        print(f"{b.processing_status}: {b.request_counts.processing} still running", flush=True)
+        time.sleep(poll_s)
+    _, rows = saved()
+    chunks = {c["chunk_id"]: c for c in load_chunks()}
+    got, n_in, n_out = {}, 0, 0
+    for r in batches.results(rec["id"]):                # any order: keyed by custom_id
+        if r.result.type != "succeeded":
+            print(f"{r.custom_id}: {r.result.type} {getattr(r.result, 'error', '')}")
+            continue
+        m = r.result.message
+        n_in, n_out = n_in + m.usage.input_tokens, n_out + m.usage.output_tokens
+        text = "".join(b.text for b in m.content if b.type == "text")
+        src = rows[r.custom_id]["sources_sent"]
+        got[r.custom_id] = {"qid": r.custom_id, "time": datetime.now().isoformat(timespec="seconds"), "model": config.SONNET_MODEL,
+                            "served_model": m.model, "effort": config.REASONING_EFFORT,
+                            "finish_reason": {"end_turn": "stop", "max_tokens": "length"}.get(m.stop_reason, m.stop_reason),
+                            "seconds": None, "attempts": 1, "prompt_tokens": m.usage.input_tokens,
+                            "completion_tokens": m.usage.output_tokens, "sources_sent": src, "text": text,
+                            "block_types": [b.type for b in m.content], **finish(text, [chunks[c] for c in src])}
+    with (OUT / f"{config.SONNET_MODEL}.answers.jsonl").open("w", encoding="utf-8") as f:
+        f.writelines(json.dumps(got[q], ensure_ascii=False) + "\n" for q in rec["qids"] if q in got)
+    rec.update(actual_usd=llm.sonnet_batch_settle(rec["reserved_usd"], n_in, n_out), settled=True)
+    state.write_text(json.dumps(rec), encoding="utf-8")
+    for a in got.values():
+        print(f"{a['qid']} {a['served_model']} in {a['prompt_tokens']} out {a['completion_tokens']} {a['block_types']} "
+              f"{format_breaks(a['raw_answer'], len(a['sources_sent']), a['finish_reason']) or 'ok'}")
+    print(f"{len(got)} of {len(rec['qids'])} answered; batch cost ${rec['actual_usd']:.4f}; total spent ${llm.haiku_spent():.4f}")
+
+
+def compare(models: list[str], qids: list[str] = BATCH_QIDS) -> str:
+    """Correctness and supported/total citations per question: Haiku's saved rows next to each model's."""
+    _, haiku = saved()
+    cols = {"Haiku": haiku, **{m: {r["qid"]: r for r in load_jsonl(OUT / f"{slug(m)}.judged.jsonl")} for m in models}}
+    cell = lambda r: ("n/a" if r is None or r["correctness"] is None else f"{r['correctness']:.2f}",             # noqa: E731
+                      "n/a" if r is None else f"{r['citation_supported']}/{r['citation_pairs']}")
+    lines = ["| Question | Type | " + " | ".join(f"{m} correct | {m} citations" for m in cols) + " |", "|" + " --- |" * (2 + 2 * len(cols))]
+    for q in qids:
+        lines.append(f"| {q} | {haiku[q]['type']} | " + " | ".join(" | ".join(cell(c.get(q))) for c in cols.values()) + " |")
+    means = []
+    for c in cols.values():
+        rs = [c[q] for q in qids if q in c]
+        s, p = sum(r["citation_supported"] for r in rs), sum(r["citation_pairs"] for r in rs)
+        avg = mean([r["correctness"] for r in rs])
+        means += ["n/a" if avg is None else f"{avg:.2f}", f"{s}/{p}" + (f" = {s / p:.2f}" if p else "")]
+    return "\n".join([*lines, f"| all | {len(qids)} questions | " + " | ".join(means) + " |"])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stage", choices=("answer", "judge", "report"))
-    ap.add_argument("--model", required=True)
+    ap.add_argument("stage", choices=("answer", "judge", "report", "batch-count", "batch-submit", "batch-collect", "compare"))
+    ap.add_argument("--model", default=config.SONNET_MODEL)
     ap.add_argument("--tries", type=int, default=MAX_TRIES, help="NVIDIA tries per question (1 for a smoke test)")
     ap.add_argument("--qids", help="comma-separated subset (default: all 20)")
     args = ap.parse_args()
-    if args.stage == "answer":
+    if args.stage == "batch-count":
+        batch_count(batch_requests())
+    elif args.stage == "batch-submit":
+        batch_submit()
+    elif args.stage == "batch-collect":
+        batch_collect()
+    elif args.stage == "compare":
+        print(compare(["gemini-helium", config.SONNET_MODEL]))
+    elif args.stage == "answer":
         run_answers(args.model, args.qids.split(",") if args.qids else QIDS, tries=args.tries)
     elif args.stage == "judge":
         run_judge(args.model)

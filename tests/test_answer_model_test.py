@@ -1,5 +1,6 @@
 """answer_model_test.py and the Gemini guard, with fake LLM calls and saved rows in a temp folder."""
 import json
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -132,3 +133,83 @@ def test_nvidia_stalls_are_logged_retried_and_two_failed_questions_stop(setup, m
     assert seen[0] == (answer_mod.SYSTEM + amt.NO_LATEX, 1) and config.NVIDIA_TIMEOUT_S == amt.STALL_S
     script[:] = [_Http(404)]
     assert amt.run_answers(model, ["w01"]) is False and not script          # unknown model: no retry
+
+
+# ---- Sonnet: one batch, behind a flag, with the spend reserved first
+class _Batches:
+    def __init__(self):
+        self.created = []
+
+    def create(self, requests):
+        self.created.append(requests)
+        return NS(id="b1")
+
+    def retrieve(self, bid):
+        return NS(processing_status="ended", request_counts=NS(processing=0))
+
+    def results(self, bid):
+        for r in reversed(self.created[0]):                    # results come in any order
+            msg = NS(model="claude-sonnet-5-5", stop_reason="end_turn", usage=NS(input_tokens=1000, output_tokens=200),
+                     content=[NS(type="text", text=f"{r['custom_id']} rule [1].")])
+            yield NS(custom_id=r["custom_id"], result=NS(type="succeeded", message=msg))
+
+
+@pytest.fixture
+def sonnet(setup, monkeypatch, tmp_path):
+    batches, counted = _Batches(), []
+    client = NS(messages=NS(batches=batches, count_tokens=lambda **kw: counted.append(kw) or NS(input_tokens=1000)))
+    monkeypatch.setattr(llm, "_haiku_client", lambda: client)
+    monkeypatch.setattr(config, "ALLOW_SONNET_BATCH", False)
+    monkeypatch.setattr(config, "HAIKU_LEDGER", tmp_path / "spend.json")
+    monkeypatch.setattr(config, "HAIKU_CALL_LOG", tmp_path / "calls.jsonl")
+    monkeypatch.setattr(config, "HAIKU_SPEND_CAP_USD", 1.80)
+    monkeypatch.setattr(amt.batch_requests, "__defaults__", (["q04", "w01"],))
+    return NS(batches=batches, counted=counted)
+
+
+def _spend(usd):
+    config.HAIKU_LEDGER.write_text(json.dumps({"usd": usd}), encoding="utf-8")
+
+
+def test_sonnet_refused_by_default_and_always_in_chat(sonnet, monkeypatch):
+    msg = [{"role": "user", "content": "x"}]
+    with pytest.raises(llm.HaikuStop, match="Refusing"):
+        llm.sonnet_count(msg, "medium")
+    with pytest.raises(llm.HaikuStop, match="Refusing"):
+        llm.sonnet_batch_submit({"q": msg}, "medium", 0.0, 0.0)
+    monkeypatch.setattr(config, "ALLOW_SONNET_BATCH", True)
+    with pytest.raises(llm.HaikuStop, match="Refusing"):
+        llm.chat(msg, model="claude-sonnet-5-5", role="answer")
+    assert not sonnet.batches.created
+
+
+def test_sonnet_batch_stops_above_the_cap(sonnet):
+    _spend(1.79)
+    with pytest.raises(SystemExit, match="STOP"):
+        amt.batch_submit()
+    assert not sonnet.batches.created and llm.haiku_spent() == 1.79
+
+
+def test_sonnet_batch_submit_reserve_collect_settle(sonnet, setup):
+    _spend(1.0)
+    amt.batch_submit()
+    worst = 2 * (1000 * 1e-6 + 2500 * 5e-6)
+    assert llm.haiku_spent() == pytest.approx(1.0 + worst)
+    p = sonnet.batches.created[0][0]["params"]
+    assert (p["model"], p["max_tokens"], p["thinking"]) == ("claude-sonnet-5-5", 2500, {"type": "between_tools"})
+    assert p["system"] == answer_mod.SYSTEM + amt.NO_LATEX and p["messages"][0]["role"] == "user"
+    assert {k: v for k, v in p.items() if k != "max_tokens"} == sonnet.counted[0]      # counted exactly what is sent
+    with pytest.raises(SystemExit, match="already submitted"):
+        amt.batch_submit()
+    amt.batch_collect(poll_s=0)
+    assert llm.haiku_spent() == pytest.approx(1.0 + 2 * (1000 * 1e-6 + 200 * 5e-6))
+    saved = amt.load_jsonl(setup / "claude-sonnet-5-5.answers.jsonl")
+    assert [(r["qid"], r["raw_answer"], r["finish_reason"]) for r in saved] == [("q04", "q04 rule [1].", "stop"), ("w01", "w01 rule [1].", "stop")]
+    assert len(sonnet.batches.created) == 1
+
+
+def test_compare_table(setup):
+    (setup / "m.judged.jsonl").write_text(json.dumps({"qid": "q04", "correctness": 1.0, "citation_supported": 3, "citation_pairs": 4}) + "\n")
+    out = amt.compare(["m"], ["q04", "w01"])
+    assert "| q04 | single-doc | 0.50 | 1/2 | 1.00 | 3/4 |" in out and "| w01 | wide | 0.50 | 1/2 | n/a | n/a |" in out
+    assert out.endswith("| all | 2 questions | 0.50 | 2/4 = 0.50 | 1.00 | 3/4 = 0.75 |")

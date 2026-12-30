@@ -132,6 +132,13 @@ HAIKU_MAX_PROMPT_TOKENS = 100_000
 HAIKU_PROMPT_EST_FACTOR = 1.3        # cl100k count x this = Haiku token estimate before a call
 HAIKU_SPEND_CAP_USD = float(os.environ.get("HAIKU_SPEND_CAP_USD", "2.0"))
 HAIKU_LEDGER = DATA_DIR / "haiku_spend.json"
+# claude-sonnet-5-5 is reachable only through llm.sonnet_batch (Message Batches, half price), and only
+# with this flag, which answer_model_test.py sets for its own process. llm.chat always refuses it.
+ALLOW_SONNET_BATCH = os.environ.get("ALLOW_SONNET_BATCH", "0") == "1"
+SONNET_MODEL = "claude-sonnet-5-5"
+SONNET_BATCH_PRICE_IN = 1.00 / 1e6   # USD per token: $2 / $10 per 1M at 50% off
+SONNET_BATCH_PRICE_OUT = 5.00 / 1e6
+SONNET_BATCH_MAX_TOKENS = 2500
 HAIKU_CALL_LOG = DATA_DIR / "haiku_calls.jsonl"
 HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 2500, "sufficiency": 1200,
                          "judge": 1000, "router": 300, "map": 600}
