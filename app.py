@@ -9,7 +9,12 @@
                                           docs_found, mapping (doc i/N), reducing. "fallback": the
                                           answer model failed and Haiku takes over.
     GET  /health                       -> system, effort, models per role, retriever state, Gemini calls today
+    POST /access {"code": "..."}       -> sets the access cookie (see below)
     GET  /                             -> static/index.html
+
+With APP_ACCESS_CODE set, /ask and /ask/stream answer 401 without the code: the page sends it once to /access
+and gets a cookie, scripts send it as the header X-Access-Code. After ACCESS_MAX_WRONG wrong codes an address
+has to wait (429). /health then only says that the app is up.
 
 The system (baseline | phase4 | phase5) comes from config.APP_SYSTEM (env SYSTEM, default
 phase5) and the reasoning effort from config.REASONING_EFFORT (env REASONING_EFFORT). With
@@ -28,6 +33,8 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import queue
 import re
@@ -36,7 +43,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -174,12 +181,69 @@ def load_retriever():
 
     r = Retriever(("study",))
     _ = (r.embedder, r.reranker)     # cached properties: load the GPU models once
+    warm_up(r)
     return r
+
+
+def warm_up(retriever) -> None:
+    """Do the slow first-use work now, so the first visitor does not wait for it: one search, the tokenizer
+    and the LLM clients. No LLM call."""
+    retriever.retrieve("goodwill", None, 1)
+    llm._prompt_tokens([{"content": "goodwill"}])
+    for build in (llm._haiku_client, lambda: llm.client(llm.provider_of(config.APP_ANSWER_MODEL))):
+        try:
+            build()
+        except RuntimeError as exc:          # a missing key: reported when a question needs it
+            print(f"[app] {exc}")
 
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     wide: bool = False          # wide-mode checkbox: force the wide path
+
+
+class AccessRequest(BaseModel):
+    code: str = Field(max_length=200)
+
+
+class AccessGate:
+    """The access code, checked in constant time, with a limit on wrong tries per address."""
+    COOKIE = "icai_access"
+
+    def __init__(self, code: str):
+        self.code = code
+        self.token = hmac.new(code.encode(), b"icai-access-v1", hashlib.sha256).hexdigest()    # the cookie, never the code
+        self.wrong: dict[str, list[float]] = {}
+        self.lock = threading.Lock()
+
+    def _try(self, address: str, given: str, wanted: str) -> bool:
+        with self.lock:
+            now = time.time()
+            self.wrong = {a: t for a, t in self.wrong.items() if now - t[-1] < config.ACCESS_WINDOW_S}
+            tries = [t for t in self.wrong.get(address, []) if now - t < config.ACCESS_WINDOW_S]
+            if len(tries) >= config.ACCESS_MAX_WRONG:
+                raise HTTPException(429, "Too many wrong codes. Wait 10 minutes, then try again.")
+            ok = hmac.compare_digest(given.encode(), wanted.encode())
+            if not ok:
+                self.wrong[address] = tries + [now]
+            return ok
+
+    def check_code(self, request: Request, code: str) -> bool:
+        return self._try(request.client.host if request.client else "", code.strip(), self.code)
+
+    def is_open(self, request: Request) -> bool:
+        """True without a code set, or when the request carries the right cookie or header."""
+        if not self.code:
+            return True
+        if header := request.headers.get("x-access-code"):
+            return self.check_code(request, header)
+        if cookie := request.cookies.get(self.COOKIE):          # counted too, or cookies would be a way around the limit
+            return self._try(request.client.host if request.client else "", cookie, self.token)
+        return False
+
+    def require(self, request: Request) -> None:
+        if not self.is_open(request):
+            raise HTTPException(401, "Access code needed")
 
 
 def _sse(event: str, data: dict) -> str:
@@ -203,6 +267,7 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
     app.state.retriever = retriever
     app.state.system = system
     app.state.router = router
+    gate = AccessGate(config.APP_ACCESS_CODE)
     app.state.lock = threading.Lock()      # one question at a time: the models share one GPU
 
     def _question(q: str) -> str:
@@ -211,9 +276,20 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
             raise HTTPException(422, "question is empty")
         return q
 
+    @app.post("/access")
+    def access(req: AccessRequest, request: Request, response: Response) -> dict:
+        if gate.code and not gate.check_code(request, req.code):
+            raise HTTPException(401, "That code is not right.")
+        response.set_cookie(gate.COOKIE, gate.token, max_age=7 * 86400, httponly=True, samesite="strict",
+                            secure=request.url.scheme == "https")
+        return {"access": "ok"}
+
     @app.get("/health")
-    def health() -> dict:
-        return {"status": "ok", "system": app.state.system, "reasoning_effort": config.REASONING_EFFORT,
+    def health(request: Request, response: Response) -> dict:
+        if not gate.is_open(request):
+            response.delete_cookie(gate.COOKIE)               # an old cookie must not count as a wrong try again
+            return {"status": "ok", "access": "code needed"}
+        return {"status": "ok", "access": "ok", "system": app.state.system, "reasoning_effort": config.REASONING_EFFORT,
                 "router": app.state.router, "wide_mode": True,
                 "retriever_loaded": app.state.retriever is not None,
                 "busy": app.state.lock.locked(),
@@ -226,7 +302,7 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
                                ("answer", config.APP_ANSWER_MODEL), ("planner", config.PLANNER_MODEL),
                                ("sufficiency", config.SUFFICIENCY_MODEL))}}}
 
-    @app.post("/ask")
+    @app.post("/ask", dependencies=[Depends(gate.require)])
     def ask(req: AskRequest) -> dict:
         q = _question(req.question)
         with app.state.lock:
@@ -236,7 +312,7 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
             except llm.DailyLimitError as exc:
                 raise HTTPException(503, f"LLM provider limit reached: {exc}") from exc
 
-    @app.get("/ask/stream")
+    @app.get("/ask/stream", dependencies=[Depends(gate.require)])
     async def ask_stream(question: str = Query(..., min_length=1, max_length=4000), wide: bool = False):
         q = _question(question)
         events: queue.Queue = queue.Queue()

@@ -359,3 +359,20 @@ def test_cut_map_and_reduce_are_kept_not_a_stop(fake):
         msgs = fake(reply("part", stop="max_tokens"), reply("longer", stop="max_tokens"))
         r = llm.chat(MSG, model="claude-haiku-5-5", role=role)
         assert len(msgs.calls) == 2 and r["truncated"] and r["text"] == "longer"
+
+
+def test_a_missing_or_damaged_ledger_never_resets_the_spend(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "HAIKU_LEDGER", tmp_path / "ledger.json")
+    monkeypatch.setattr(config, "HAIKU_CALL_LOG", tmp_path / "calls.jsonl")
+    assert llm.haiku_spent() == 0.0                                       # a fresh start: neither file exists
+    assert llm._record_haiku({"role": "plan"}, 1.5) == 1.5 and llm.haiku_spent() == 1.5
+    with config.HAIKU_CALL_LOG.open("a", encoding="utf-8") as f:
+        f.write('{"time": "cut off')
+    config.HAIKU_LEDGER.write_text('{"us', encoding="utf-8")
+    assert llm.haiku_spent() == 1.5
+    config.HAIKU_LEDGER.unlink()
+    assert llm.haiku_spent() == 1.5
+    config.HAIKU_LEDGER.write_text("", encoding="utf-8")
+    config.HAIKU_CALL_LOG.unlink()
+    with pytest.raises(llm.HaikuStop):                                       # unknown spend: stop, do not guess 0
+        llm.haiku_spent()

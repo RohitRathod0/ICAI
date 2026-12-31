@@ -17,7 +17,7 @@ def test_every_setting_in_the_code_is_listed_and_nothing_else():
 
 def test_no_key_has_a_value():
     keys = {k: v.split("#")[0].strip() for k, v in LISTED.items() if k.endswith("_KEY")}
-    assert len(keys) == 7 and not any(keys.values())
+    assert len(keys) == 7 and not any(keys.values()) and not LISTED["APP_ACCESS_CODE"].split("#")[0].strip()
 
 
 def test_dotenv_is_loaded_before_the_first_setting(tmp_path):

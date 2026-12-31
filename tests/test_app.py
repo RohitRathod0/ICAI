@@ -348,3 +348,16 @@ def test_haiku_and_groq_errors_never_switch_models():
 def test_friendly_errors(exc, title):
     out = app_mod.friendly_error(exc)
     assert out["title"] == title and out["hint"]
+
+
+def test_warm_up_makes_no_llm_call_and_survives_a_missing_key(monkeypatch, capsys):
+    built = []
+
+    def no_key():
+        raise llm.HaikuStop("No Anthropic key: set ANTHROPIC_API_KEY in .env")
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: pytest.fail("an LLM call"))
+    monkeypatch.setattr(llm, "_haiku_client", no_key)
+    monkeypatch.setattr(llm, "client", built.append)
+    r = FakeRetriever()
+    app_mod.warm_up(r)
+    assert len(r.queries) == 1 and built == ["gemini"] and "No Anthropic key" in capsys.readouterr().out

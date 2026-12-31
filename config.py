@@ -189,6 +189,12 @@ APP_SYSTEM = os.environ.get("SYSTEM", "phase5")       # baseline | phase4 | phas
 # Writes the final answer on every route (wide mode excepted). A Gemini or NVIDIA model gets one try of at
 # most APP_ANSWER_TIMEOUT_S; on any error Haiku answers instead. claude-haiku-5-5 here: Haiku only.
 APP_ANSWER_MODEL = os.environ.get("APP_ANSWER_MODEL", "gemini-helium")
+# Exception: a Gemini 503 is tried once more after GEMINI_RETRY_WAIT_S, while fewer than GEMINI_RETRY_BELOW calls are used today.
+GEMINI_RETRY_WAIT_S = 10
+GEMINI_RETRY_BELOW = 14
+# Code that opens the app for others (the public link). Empty: no gate, for use on this machine only.
+APP_ACCESS_CODE = os.environ.get("APP_ACCESS_CODE", "").strip()
+ACCESS_MAX_WRONG, ACCESS_WINDOW_S = 10, 600           # wrong codes per address before it has to wait
 APP_ANSWER_TIMEOUT_S = float(os.environ.get("APP_ANSWER_TIMEOUT_S", "120"))
 APP_SNIPPET_CHARS = 600                               # source text shown when a citation chip opens
 ROUTER_REASONING_EFFORT = "low"     # route(): one small JSON {route, concepts}

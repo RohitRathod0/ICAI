@@ -57,6 +57,9 @@
   .btn:disabled { opacity: .55; cursor: default; }
 
   label.field { display: block; font-weight: 600; margin-bottom: 8px; }
+  #code { display: block; width: 100%; max-width: 320px; padding: 10px 14px; min-height: 44px; background: var(--bg); color: inherit; font: inherit;
+          border: 1px solid var(--field); border-radius: 8px; }
+  #gate .meta { margin: 0 0 16px; }
   textarea { display: block; width: 100%; min-height: 112px; max-height: 320px; field-sizing: content; resize: vertical; padding: 12px 14px; background: var(--bg);
              border: 1px solid var(--field); border-radius: 8px; }
   textarea::placeholder { color: var(--muted); opacity: 1; }
@@ -161,7 +164,15 @@
     <button class="btn" id="theme" type="button">Dark mode</button>
   </header>
 
-  <section class="card">
+  <form class="card hidden" id="gate">
+    <label class="field" for="code">Access code</label>
+    <p class="meta">This demo is private. Enter the code you were given.</p>
+    <input id="code" type="password" autocomplete="current-password" maxlength="200" required>
+    <div class="row"><button class="btn primary" id="unlock" type="submit">Continue</button>
+      <span class="meta" id="gateStatus" role="alert"></span></div>
+  </form>
+
+  <section class="card hidden" id="askCard">
     <label class="field" for="q">Your question</label>
     <textarea id="q" maxlength="4000" placeholder="e.g. A truck is overloaded and charged under both the Motor Vehicles Act and a state law. Can it be punished twice?"></textarea>
     <div class="row">
@@ -405,10 +416,27 @@ function renderTrace(tr) {
   $("trace").innerHTML = parts.join("");
 }
 
-// ---- footer: Gemini calls today, as counted by the app
+// ---- access code: the question card shows only when the server says the code is not needed or already given
+function openGate(open) {
+  show("gate", !open); show("askCard", open);
+  if (!open) $("code").focus();
+}
+$("gate").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("unlock").disabled = true; $("gateStatus").textContent = "";
+  try {
+    const r = await fetch("/access", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: $("code").value }) });
+    if (r.ok) { $("code").value = ""; await showQuota(); $("q").focus(); }
+    else { $("gateStatus").textContent = (r.status === 401 || r.status === 429) ? (await r.json()).detail : "That did not work. Try again."; $("code").select(); }
+  } catch (e) { $("gateStatus").textContent = "The app could not be reached. Try again."; }
+  $("unlock").disabled = false;
+});
+
+// ---- on load and after each answer: is the code needed, and the footer with today's Gemini calls (counted by the app)
 async function showQuota() {
-  let q = null;
-  try { q = (await (await fetch("/health")).json()).gemini_quota; } catch (e) {}
+  let q = null, access = "ok";
+  try { const h = await (await fetch("/health")).json(); q = h.gemini_quota; access = h.access || access; } catch (e) {}
+  openGate(access === "ok");
   show("quota", Boolean(q));
   if (!q) return;
   const at = new Date(q.resets_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -505,7 +533,7 @@ function ask(q, wide) {
       const e = JSON.parse(m.data);
       fail(e.title, e.hint, e.message);
     } else if (es) {                // the connection dropped: do not let EventSource re-ask the question
-      fail("The connection to the app was lost", "Check that the app is still running, then try again.");
+      fail("The connection to the app was lost", "Check that the app is still running, then try again. If it asks for the access code, enter it again.");
     }
   });
 }

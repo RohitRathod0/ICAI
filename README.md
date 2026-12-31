@@ -2,6 +2,20 @@
 
 Question answering over ICAI CA Intermediate and CA Final study material. Answers come only from the study material, and every claim cites its source as `[level / paper / chapter-unit / para]`. The full spec is in `ICAI multi-doc RAG PRD.md`.
 
+## Live demo
+
+**https://music-familiar-baton.ngrok-free.dev** (access code shared separately)
+
+The first visit shows ngrok's own notice page; press "Visit Site", then enter the access code. The demo runs on a laptop behind an ngrok tunnel, so the link works only while that laptop is on. Questions are answered one at a time.
+
+To run the same thing yourself: follow [How to run](#how-to-run), open `http://localhost:8000`, and leave `APP_ACCESS_CODE` empty if only you use it. To share it through your own link:
+
+1. Install ngrok (`winget install Ngrok.Ngrok`) and run `ngrok config add-authtoken <your token>` once.
+2. In `.env`, set `APP_ACCESS_CODE` and `NGROK_DOMAIN` (your free static domain from dashboard.ngrok.com).
+3. Start `run_demo.bat`. It starts the app on port 8000 and the tunnel, and starts either one again if it crashes. The models load once, at the start. Ctrl+C stops both.
+
+`/ask` and `/ask/stream` answer 401 without the code, and 10 wrong codes from one address block it for 10 minutes. The app stops calling Claude Haiku when the total in `data/haiku_spend.json` reaches `HAIKU_SPEND_CAP_USD` ($2.00 by default); the total survives restarts.
+
 ## The problem
 
 CA exam questions rarely sit inside one chapter. A typical question mixes:
@@ -103,7 +117,7 @@ ANTHROPIC_API_KEY=...    # Claude Haiku: router, planner, sufficiency check, fal
 # open http://localhost:8000
 ```
 
-Who does what: **Gemini Helium writes the final answer** on every route, in one call. The router, planner and sufficiency check run on Claude Haiku 5.5. If Gemini fails in any way (daily limit, 503, no reply within 120 seconds, bad key, empty or cut-off answer), Haiku answers from the same sources. The page says who answered and why, and its footer counts today's Gemini calls. Google's free tier allows 20 a day and resets at midnight Pacific time; the count covers this project's own calls. Gemini's answers get one extra prompt rule, no LaTeX, and `plain_text.py` turns any formula that still arrives as LaTeX into plain text.
+Who does what: **Gemini Helium writes the final answer** on every route, in one call. The router, planner and sufficiency check run on Claude Haiku 5.5. A Gemini 503 is tried once more after 10 seconds, but only while fewer than 14 of the day's calls are used. If Gemini fails in any other way, or again (daily limit, 503, no reply within 120 seconds, bad key, empty or cut-off answer), Haiku answers from the same sources. The page says who answered and why, and its footer counts today's Gemini calls. Google's free tier allows 20 a day and resets at midnight Pacific time; the count covers this project's own calls. Gemini's answers get one extra prompt rule, no LaTeX, and `plain_text.py` turns any formula that still arrives as LaTeX into plain text.
 
 On Gemini's free tier, Google may use the questions and the study-material excerpts sent with them to improve its products. Use a paid key, or set `APP_ANSWER_MODEL=claude-haiku-5-5`, if that is not acceptable.
 
@@ -114,6 +128,7 @@ Environment settings (the main ones; `.env.example` has all of them):
 | `SYSTEM` | `phase5` | `baseline`, `phase4` or `phase5` |
 | `REASONING_EFFORT` | `medium` | the effort used for every LLM role |
 | `APP_ANSWER_MODEL` | `gemini-helium` | Writes the final answer in the app. `claude-haiku-5-5`: no Gemini at all |
+| `APP_ACCESS_CODE` | empty | Visitors must enter this code. Empty: no gate |
 | `APP_ANSWER_TIMEOUT_S` | `120` | No reply after this many seconds: Haiku answers |
 | `GEMINI_DAILY_LIMIT` | `20` | The limit the footer shows; `0` for a paid key |
 | `HAIKU_SPEND_CAP_USD` | `2.0` | Total Anthropic spend over the life of `data/haiku_spend.json`. Calls stop when it is reached |
@@ -122,11 +137,11 @@ Environment settings (the main ones; `.env.example` has all of them):
 | `LLM_MODEL`, `HARD_LLM_MODEL`, `JUDGE_MODEL` | `claude-haiku-5-5` | Evaluation runs only: answer model, answer model for every route except narrow, judge |
 | `ANSWER_PROMPT` | `v3` | Answer prompt version |
 
-API:
+API (with `APP_ACCESS_CODE` set, send the code as the header `X-Access-Code`; the page uses a cookie from `POST /access {"code": "..."}`):
 
 - `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, source, chunk_id, snippet}], unverified_refs, coverage, trace, seconds, fallback, answered_by}`. `answered_by` is `{model, name}`; `fallback` is null, or `{from, to, reason}` when Haiku had to step in. `source` is the label in parts: `{level, subject, chapter_unit, para}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`; two sources with the same label get `(part 1)`, `(part 2)`.
 - `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `routing`, `route`, `planning`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error` (`title` and `hint` in plain words, `message` with the technical detail). `fallback` comes in between when Haiku takes over. With wide mode on, the stream has `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and the payload carries `coverage`: the documents used and those found but not used, with the reason.
-- `GET /health` returns the system, the model per role and `gemini_quota`: `{model, used, limit, resets_at}`.
+- `GET /health` returns `access` (`ok` or `code needed`) and, with the code, the system, the model per role and `gemini_quota`: `{model, used, limit, resets_at}`.
 
 The Haiku fallback exists only in the app. In an evaluation run an error stops the run, so its results never mix models.
 

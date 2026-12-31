@@ -26,6 +26,7 @@ import refs
 
 QUESTION = ("How is goodwill treated after an amalgamation under AS 14 and after a business combination "
             "under Ind AS 103? Work out the yearly charge on goodwill of Rs. 50 lakh.")
+CODE = "demo-code"
 DESKTOP, MOBILE = {"width": 1280, "height": 800}, {"width": 390, "height": 844}
 
 
@@ -120,6 +121,7 @@ def start_app(fake: FakeLLM) -> tuple[uvicorn.Server, str]:
     llm.gemini_quota = lambda model: {"model": model, "used": 20 if fake.mode == "gemini_limit" else 6, "limit": 20,
                                       "resets_at": "2027-01-01T00:00:00-08:00"}
     config.APP_ANSWER_MODEL = "gemini-helium"
+    config.APP_ACCESS_CODE = CODE
     refs.nodes_of = lambda ids: []
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -142,7 +144,7 @@ def run(out: Path, channel: str) -> list[Path]:
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel=channel)
 
-        def new_page(viewport, scheme="light"):
+        def new_page(viewport, scheme="light", gate_shot=None):
             ctx = browser.new_context(viewport=viewport, color_scheme=scheme, device_scale_factor=2,
                                       has_touch=viewport is MOBILE, is_mobile=viewport is MOBILE)
             ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=url)
@@ -151,7 +153,18 @@ def run(out: Path, channel: str) -> list[Path]:
             page.on("console", lambda m: problems.append(f"console: {m.text}") if m.type == "error" else None)
             page.on("request", lambda r: None if r.url.startswith((url, "data:")) else problems.append(f"outside request: {r.url}"))
             page.goto(url)
+            page.wait_for_selector("#gate", state="visible")
+            expect(not page.is_visible("#askCard"), "the question card shows before the code is entered")
+            if gate_shot:
+                page.fill("#code", "wrong")
+                page.click("#unlock")
+                page.wait_for_function("document.getElementById('gateStatus').textContent.includes('not right')")
+                shot(page, gate_shot, full=False)
+                problems[:] = [p for p in problems if "401" not in p]        # the browser logs the refused code itself
+            page.fill("#code", CODE)
+            page.click("#unlock")
             page.wait_for_selector("#quota", state="visible")
+            expect(not page.is_visible("#gate"), "the gate stayed open after the right code")
             return page
 
         def shot(page, name, full=True):
@@ -173,7 +186,7 @@ def run(out: Path, channel: str) -> list[Path]:
                 problems.append(what)
 
         for size, viewport in (("desktop", DESKTOP), ("mobile", MOBILE)):
-            page = new_page(viewport)
+            page = new_page(viewport, gate_shot=f"{size}-access-code")
             shot(page, f"{size}-empty", full=False)
             ask(page)
             chips = page.locator("#answer .chip")

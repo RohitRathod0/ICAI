@@ -19,6 +19,7 @@ Rate limits:
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -309,11 +310,24 @@ _ALLOWED_EFFORT = ("low", "medium", "high")     # thinking "disabled" is allowed
 
 
 def haiku_spent() -> float:
-    """Total USD spent on Haiku so far, over every process (the ledger file)."""
+    """Total USD spent on Haiku so far, over every process and restart (the ledger file). A missing or
+    damaged ledger is read back from the call log, never taken as 0: that would lift the spend cap."""
     try:
-        return float(json.loads(config.HAIKU_LEDGER.read_text(encoding="utf-8")).get("usd", 0.0))
-    except (FileNotFoundError, ValueError):
-        return 0.0
+        return float(json.loads(config.HAIKU_LEDGER.read_text(encoding="utf-8"))["usd"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        lines = config.HAIKU_CALL_LOG.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+    for line in reversed(lines):
+        try:
+            return float(json.loads(line)["total_usd"])
+        except (ValueError, KeyError, TypeError):
+            continue                                    # a half-written last line
+    if config.HAIKU_LEDGER.exists() or lines:
+        raise HaikuStop(f"Cannot read the spend so far from {config.HAIKU_LEDGER.name}: no Haiku calls until it is repaired")
+    return 0.0
 
 
 def haiku_cost(usage) -> float:
@@ -331,7 +345,9 @@ def _record_haiku(rec: dict, usd: float) -> float:
     with _ledger_lock:
         total = haiku_spent() + usd
         led = {"usd": round(total, 6), "updated": datetime.now().isoformat(timespec="seconds")}
-        config.HAIKU_LEDGER.write_text(json.dumps(led), encoding="utf-8")
+        tmp = config.HAIKU_LEDGER.with_suffix(".tmp")            # replaced in one step: a crash cannot leave half a file
+        tmp.write_text(json.dumps(led), encoding="utf-8")
+        os.replace(tmp, config.HAIKU_LEDGER)
         with config.HAIKU_CALL_LOG.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"time": led["updated"], **rec, "usd": round(usd, 6),
                                 "total_usd": led["usd"]}) + "\n")
@@ -541,16 +557,31 @@ def fallback_reason(exc: Exception) -> str:
     return "error"
 
 
+def _retry_gemini(exc: Exception, model: str) -> bool:
+    """503 only, and only while fewer than GEMINI_RETRY_BELOW of today's calls are used (the failed one included)."""
+    if provider_of(model) != "gemini" or getattr(exc, "status_code", None) != 503:
+        return False
+    q = gemini_quota(model)
+    return not q["limit"] or q["used"] < config.GEMINI_RETRY_BELOW
+
+
 def with_haiku_fallback(call, model: str, on_fallback=None):
     """call(model, **chat_kwargs), and call(HAIKU_MODEL) if an optional answer model fails in any way:
     limit, error, no reply within APP_ANSWER_TIMEOUT_S, empty or cut-off answer. Only when on_fallback is
     given (the app passes it): evaluation runs leave it None, so a run never mixes models. The optional
-    model gets one try, so nobody waits through the back-off and a question costs one call of its quota.
+    model gets one try, plus one more after a Gemini 503 while enough of the day's calls are left.
     on_fallback({"from", "to", "reason"}) is called before Haiku starts."""
     if on_fallback is None or provider_of(model) not in FALLBACK_PROVIDERS:
         return call(model)
     try:
-        out = call(model, retries=1, timeout=config.APP_ANSWER_TIMEOUT_S)
+        try:
+            out = call(model, retries=1, timeout=config.APP_ANSWER_TIMEOUT_S)
+        except Exception as exc:
+            if not _retry_gemini(exc, model):
+                raise
+            print(f"[llm] {model}: 503, one more try in {config.GEMINI_RETRY_WAIT_S} s")
+            time.sleep(config.GEMINI_RETRY_WAIT_S)
+            out = call(model, retries=1, timeout=config.APP_ANSWER_TIMEOUT_S)
         resp = out.get("llm") or out.get("resp") or {}
         if not (resp.get("text") or "").strip() or resp.get("finish_reason") not in ("stop", None):
             raise NoAnswer(f"finish_reason {resp.get('finish_reason')!r}, {len(resp.get('text') or '')} characters")

@@ -97,6 +97,28 @@ def test_haikus_prompt_has_no_latex_rule(monkeypatch):
     assert seen[0][0]["content"] == answer.SYSTEM
 
 
+@pytest.mark.parametrize("used_before, status, calls", [
+    (0, 503, 2), (12, 503, 2), (13, 503, 1), (19, 503, 1), (0, 500, 1), (0, 429, 1)])
+def test_a_503_is_retried_once_after_10_s_while_fewer_than_14_calls_are_used(gemini, monkeypatch, used_before, status, calls):
+    waits, notices = [], []
+    monkeypatch.setattr(llm.time, "sleep", waits.append)
+    monkeypatch.setattr(llm, "_chat_haiku", lambda *a, **kw: {"text": "Haiku [1].", "seconds": 0, "finish_reason": "stop"})
+    for _ in range(used_before):
+        llm._count_gemini_call(GEMINI)
+    gemini.errors = [_Err(status, "minute"), _Err(503)]
+    out = answer.generate("Q?", [CHUNK], model=GEMINI, on_fallback=notices.append)
+    assert len(gemini.sent) == calls and waits == [10] * (calls - 1)
+    assert out["raw_answer"] == "Haiku [1]." and len(notices) == 1
+    assert llm.gemini_quota(GEMINI)["used"] == used_before + calls
+
+
+def test_a_retry_that_works_needs_no_haiku(gemini, monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    gemini.errors, notices = [_Err(503)], []
+    assert answer.generate("Q?", [CHUNK], model=GEMINI, on_fallback=notices.append)["raw_answer"] == "So 1/2 [1]."
+    assert not notices and len(gemini.sent) == 2
+
+
 def test_a_server_that_never_replies_is_given_up_on(monkeypatch, tmp_path):
     """The real OpenAI client against a silent local server: the time limit works and Haiku gets the question."""
     from openai import OpenAI
