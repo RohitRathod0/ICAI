@@ -15,6 +15,15 @@ try:                                        # before the first setting is read; 
 except ImportError:
     pass
 DATA_DIR = Path(os.environ.get("ICAI_DATA_DIR", PROJECT_DIR / "data"))
+ON_SPACE = bool(os.environ.get("SPACE_ID"))     # set by Hugging Face inside a Space
+# The spend and Gemini counters. The laptop and the Hugging Face Space use the same keys, so each copy writes
+# its own files and adds the other copy's: together they stay under one cap. On the Space both folders are in
+# the mounted bucket; the laptop exchanges them with the bucket (counters.py). No other folder: one copy only.
+COUNTERS_DIR = Path(os.environ.get("ICAI_COUNTERS_DIR", DATA_DIR))
+COUNTERS_BUCKET = os.environ.get("COUNTERS_BUCKET", "")
+_SPACE_COUNTERS = DATA_DIR / "space_counters"
+OTHER_COUNTERS_DIR = (Path(os.environ["ICAI_OTHER_COUNTERS_DIR"]) if os.environ.get("ICAI_OTHER_COUNTERS_DIR")
+                      else _SPACE_COUNTERS if COUNTERS_BUCKET or _SPACE_COUNTERS.exists() else None)
 
 # Corpus roots: folders that contain a "CA Final" or "CA Inter" folder (or are one).
 # Separate several roots with os.pathsep (";" on Windows).
@@ -106,7 +115,7 @@ GEMINI_MIN_MAX_TOKENS = 16_000
 # Free tier: requests per day and model, reset at midnight Pacific time. llm.py counts this project's own
 # calls in GEMINI_USAGE; the app shows the count.
 GEMINI_DAILY_LIMIT = int(os.environ.get("GEMINI_DAILY_LIMIT", "20"))
-GEMINI_USAGE = DATA_DIR / "gemini_usage.json"
+GEMINI_USAGE = COUNTERS_DIR / "gemini_usage.json"
 NVIDIA_BASE_URL = os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
 NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "")
 NVIDIA_TIMEOUT_S = 600
@@ -137,7 +146,7 @@ HAIKU_LONG_PRICE_FACTOR = 5          # both rates above 100K input tokens
 HAIKU_MAX_PROMPT_TOKENS = 100_000
 HAIKU_PROMPT_EST_FACTOR = 1.3        # cl100k count x this = Haiku token estimate before a call
 HAIKU_SPEND_CAP_USD = float(os.environ.get("HAIKU_SPEND_CAP_USD", "2.0"))
-HAIKU_LEDGER = DATA_DIR / "haiku_spend.json"
+HAIKU_LEDGER = COUNTERS_DIR / "haiku_spend.json"
 # claude-sonnet-5-5 is reachable only through llm.sonnet_batch (Message Batches, half price), and only
 # with this flag, which answer_model_test.py sets for its own process. llm.chat always refuses it.
 ALLOW_SONNET_BATCH = os.environ.get("ALLOW_SONNET_BATCH", "0") == "1"
@@ -145,7 +154,7 @@ SONNET_MODEL = "claude-sonnet-5-5"
 SONNET_BATCH_PRICE_IN = 1.00 / 1e6   # USD per token: $2 / $10 per 1M at 50% off
 SONNET_BATCH_PRICE_OUT = 5.00 / 1e6
 SONNET_BATCH_MAX_TOKENS = 2500
-HAIKU_CALL_LOG = DATA_DIR / "haiku_calls.jsonl"
+HAIKU_CALL_LOG = COUNTERS_DIR / "haiku_calls.jsonl"
 HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 2500, "sufficiency": 1200,
                          "judge": 1000, "router": 300, "map": 600}
 HAIKU_RETRY_ROLES = ("answer", "reduce", "map")   # a cut reply is retried once at HAIKU_RETRY_MAX_TOKENS
@@ -196,6 +205,9 @@ GEMINI_RETRY_BELOW = 14
 APP_ACCESS_CODE = os.environ.get("APP_ACCESS_CODE", "").strip()
 ACCESS_MAX_WRONG, ACCESS_WINDOW_S = 10, 600           # wrong codes per address before it has to wait
 APP_ANSWER_TIMEOUT_S = float(os.environ.get("APP_ANSWER_TIMEOUT_S", "120"))
+# On the Space, the pass that lets a request use the GPU ends 60 s after the request came in. One that
+# waited longer than this for its turn is told to come again ("renew"), so its searches fit in the pass.
+SPACE_MAX_WAIT_S = 10
 APP_SNIPPET_CHARS = 600                               # source text shown when a citation chip opens
 ROUTER_REASONING_EFFORT = "low"     # route(): one small JSON {route, concepts}
 ROUTER_MAX_TOKENS = 4000            # below the NVIDIA floor on purpose; a cut reply retries once with it

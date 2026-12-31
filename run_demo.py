@@ -19,6 +19,8 @@ import config
 
 PORT = 8000
 DOMAIN = os.environ.get("NGROK_DOMAIN", "music-familiar-baton.ngrok-free.dev")
+if os.environ.get("HF_TOKEN"):          # one spend cap with the Hugging Face Space (counters.py)
+    os.environ.setdefault("COUNTERS_BUCKET", "rohit21789/icai-tutor-counters")
 NGROK_LOG = config.DATA_DIR / "ngrok.log"
 STARTUP_S = 300                 # the models load before the app answers /health
 STABLE_S = 60                   # a program that ran this long starts again without a longer wait

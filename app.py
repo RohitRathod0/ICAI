@@ -7,7 +7,8 @@
                                           answering, then done (the /ask payload) or error.
                                           A "wide" question instead streams breadth_retrieving,
                                           docs_found, mapping (doc i/N), reducing. "fallback": the
-                                          answer model failed and Haiku takes over.
+                                          answer model failed and Haiku takes over. "renew" (Space only):
+                                          the wait for a turn was too long, ask again.
     GET  /health                       -> system, effort, models per role, retriever state, Gemini calls today
     POST /access {"code": "..."}       -> sets the access cookie (see below)
     GET  /                             -> static/index.html
@@ -33,6 +34,7 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import hmac
 import json
@@ -40,7 +42,7 @@ import queue
 import re
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -50,6 +52,7 @@ from pydantic import BaseModel, Field
 import agent
 import answer as answer_mod
 import config
+import counters
 import llm
 
 SYSTEMS = ("baseline", "phase4", "phase5")
@@ -91,6 +94,14 @@ def friendly_error(exc: Exception) -> dict:
     if "spend cap" in msg:
         return {"title": "The spending limit for this app has been reached",
                 "hint": "No more answers can be written until the limit (HAIKU_SPEND_CAP_USD) is raised."}
+    if type(exc).__name__.startswith("ZeroGPU"):          # Hugging Face's shared GPU (space_app.py)
+        if "Quota" in type(exc).__name__ or "Duration" in type(exc).__name__:
+            return {"title": "Today's free GPU time is used up",
+                    "hint": "Hugging Face gives every visitor a few GPU minutes a day, more when signed in to a free "
+                            "account. Sign in, or try again tomorrow."}
+        if "Expired" in msg:
+            return {"title": "The search took too long", "hint": "The shared GPU was busy for a while. Ask the question again."}
+        return {"title": "No GPU is free right now", "hint": "The search runs on a shared GPU. Try again in a minute."}
     if re.search(r"No \w+ key", msg) or status in (401, 403) or "AuthenticationError" in msg:
         return {"title": "The answer model is not set up",
                 "hint": "Its API key is missing or was not accepted. Check the .env file, then restart the app."}
@@ -150,6 +161,9 @@ def run_question(question: str, retriever, system: str, progress=None, router: b
     t0 = time.time()
     fallback: dict = {}
     model = config.HARD_LLM_MODEL if wide else config.APP_ANSWER_MODEL
+    gpu = getattr(retriever, "gpu", None)       # GPU seconds, counted on the Space only
+    if gpu:
+        gpu.reset()
 
     def on_fallback(info: dict) -> None:
         fallback.update(info)
@@ -171,6 +185,8 @@ def run_question(question: str, retriever, system: str, progress=None, router: b
         out = agent.run(question, retriever, loop=(system == "phase5"), progress=emit, routed=router,
                         on_fallback=on_fallback, answer_model=model, wide_route=False)
         out["trace"]["retrieved"] = out["retrieved"]
+    if gpu:
+        out["trace"]["gpu"] = gpu.summary()
     return build_payload(out, retriever.chunks, system, time.time() - t0, fallback or None,
                          fallback.get("to", model))
 
@@ -189,6 +205,10 @@ def warm_up(retriever) -> None:
     """Do the slow first-use work now, so the first visitor does not wait for it: one search, the tokenizer
     and the LLM clients. No LLM call."""
     retriever.retrieve("goodwill", None, 1)
+    warm_up_llm()
+
+
+def warm_up_llm() -> None:
     llm._prompt_tokens([{"content": "goodwill"}])
     for build in (llm._haiku_client, lambda: llm.client(llm.provider_of(config.APP_ANSWER_MODEL))):
         try:
@@ -215,6 +235,19 @@ class AccessGate:
         self.token = hmac.new(code.encode(), b"icai-access-v1", hashlib.sha256).hexdigest()    # the cookie, never the code
         self.wrong: dict[str, list[float]] = {}
         self.lock = threading.Lock()
+
+    def set_cookie(self, request: Request, response: Response, open_: bool) -> None:
+        """Set the cookie, or delete it. On a Space the page sits in a frame on huggingface.co, where browsers
+        only keep a cookie marked SameSite=None and Partitioned (Starlette cannot write that one)."""
+        if config.ON_SPACE:
+            value, age = (self.token, 7 * 86400) if open_ else ('""', 0)
+            response.headers.append("set-cookie", f"{self.COOKIE}={value}; Max-Age={age}; Path=/; HttpOnly; Secure; "
+                                                  "SameSite=None; Partitioned")
+        elif open_:
+            response.set_cookie(self.COOKIE, self.token, max_age=7 * 86400, httponly=True, samesite="strict",
+                                secure=request.url.scheme == "https")
+        else:
+            response.delete_cookie(self.COOKIE)
 
     def _try(self, address: str, given: str, wanted: str) -> bool:
         with self.lock:
@@ -270,6 +303,16 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
     gate = AccessGate(config.APP_ACCESS_CODE)
     app.state.lock = threading.Lock()      # one question at a time: the models share one GPU
 
+    @contextmanager
+    def turn():
+        """One question at a time; the counters are exchanged with the other copy of the app around it."""
+        with app.state.lock:
+            counters.sync()
+            try:
+                yield
+            finally:
+                counters.sync()
+
     def _question(q: str) -> str:
         q = (q or "").strip()
         if not q:
@@ -280,14 +323,13 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
     def access(req: AccessRequest, request: Request, response: Response) -> dict:
         if gate.code and not gate.check_code(request, req.code):
             raise HTTPException(401, "That code is not right.")
-        response.set_cookie(gate.COOKIE, gate.token, max_age=7 * 86400, httponly=True, samesite="strict",
-                            secure=request.url.scheme == "https")
+        gate.set_cookie(request, response, True)
         return {"access": "ok"}
 
     @app.get("/health")
     def health(request: Request, response: Response) -> dict:
         if not gate.is_open(request):
-            response.delete_cookie(gate.COOKIE)               # an old cookie must not count as a wrong try again
+            gate.set_cookie(request, response, False)         # an old cookie must not count as a wrong try again
             return {"status": "ok", "access": "code needed"}
         return {"status": "ok", "access": "ok", "system": app.state.system, "reasoning_effort": config.REASONING_EFFORT,
                 "router": app.state.router, "wide_mode": True,
@@ -305,7 +347,7 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
     @app.post("/ask", dependencies=[Depends(gate.require)])
     def ask(req: AskRequest) -> dict:
         q = _question(req.question)
-        with app.state.lock:
+        with turn():
             try:
                 return run_question(q, app.state.retriever, app.state.system, router=app.state.router,
                                     wide=req.wide)
@@ -322,7 +364,10 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
             events.put(("progress", {**event, "t": round(time.time() - t0, 1)}))
 
         def work() -> None:
-            with app.state.lock:
+            with turn():
+                if config.ON_SPACE and time.time() - t0 > config.SPACE_MAX_WAIT_S:
+                    events.put(("renew", {}))
+                    return
                 progress({"stage": "started", "system": app.state.system, "wide": wide})
                 try:
                     events.put(("done", run_question(q, app.state.retriever, app.state.system, progress,
@@ -331,7 +376,8 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
                     events.put(("error", {"stage": "error", **friendly_error(exc),
                                           "message": f"{type(exc).__name__}: {exc}"[:500]}))
 
-        threading.Thread(target=work, daemon=True).start()
+        # in a copy of the request's context: on ZeroGPU it says whose GPU quota the search uses
+        threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
 
         async def stream():
             while True:
@@ -345,8 +391,8 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
                 elif kind == "done":
                     yield _sse("done", {"stage": "done", "t": round(time.time() - t0, 1), "result": data})
                     return
-                else:
-                    yield _sse("error", data)
+                else:                               # error, renew
+                    yield _sse(kind, data)
                     return
 
         return StreamingResponse(stream(), media_type="text/event-stream",

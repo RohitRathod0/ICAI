@@ -1,0 +1,17 @@
+# Packages of the Hugging Face Space (Linux, ZeroGPU). Same versions as the evaluated setup,
+# except torch: ZeroGPU needs 2.8 or newer.
+torch==2.10.0
+sentence-transformers==6.3.0
+transformers==5.27.1
+accelerate==1.16.0
+chromadb==1.5.9
+opentelemetry-api==1.46.2
+opentelemetry-sdk==1.46.2
+rank_bm25==0.2.2
+tiktoken==0.14.0
+openai==3.74.1
+anthropic==2.25.0
+python-dotenv==1.2.4
+tzdata==2026.6
+fastapi==0.170.1
+uvicorn==0.58.0

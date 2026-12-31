@@ -260,10 +260,10 @@ def _pacific_now() -> datetime:
     return datetime.now(ZoneInfo("America/Los_Angeles"))
 
 
-def _gemini_usage() -> dict[str, int]:
+def _gemini_usage(path=None) -> dict[str, int]:
     """Calls per model today; empty after midnight Pacific time, when Google resets the free quota."""
     try:
-        rec = json.loads(config.GEMINI_USAGE.read_text(encoding="utf-8"))
+        rec = json.loads((path or config.GEMINI_USAGE).read_text(encoding="utf-8"))
         return dict(rec["calls"]) if rec.get("day") == _pacific_now().date().isoformat() else {}
     except (FileNotFoundError, ValueError, KeyError):
         return {}
@@ -282,9 +282,13 @@ def _count_gemini_call(model: str, used_up: bool = False) -> None:
 
 def gemini_quota(model: str) -> dict:
     """{model, used, limit, resets_at}: this project's own count for today. Calls made elsewhere with the
-    same key are not in it until Google says the day is used up."""
+    same key are not in it until Google says the day is used up. The other copy of the app is counted in."""
+    used = _gemini_usage().get(model, 0)
+    if config.OTHER_COUNTERS_DIR:
+        used += _gemini_usage(config.OTHER_COUNTERS_DIR / config.GEMINI_USAGE.name).get(model, 0)
+    limit = config.GEMINI_DAILY_LIMIT
     midnight = (_pacific_now() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return {"model": model, "used": _gemini_usage().get(model, 0), "limit": config.GEMINI_DAILY_LIMIT,
+    return {"model": model, "used": min(used, limit) if limit else used, "limit": limit,
             "resets_at": midnight.isoformat()}
 
 
@@ -310,7 +314,24 @@ _ALLOWED_EFFORT = ("low", "medium", "high")     # thinking "disabled" is allowed
 
 
 def haiku_spent() -> float:
-    """Total USD spent on Haiku so far, over every process and restart (the ledger file). A missing or
+    """Total USD spent on Haiku so far: this copy of the app plus the other one (laptop / Space)."""
+    return _own_spent() + _other_spent()
+
+
+def _other_spent() -> float:
+    """What the other copy has spent. Unreadable: no Haiku calls, or the two together could pass the cap."""
+    if config.OTHER_COUNTERS_DIR is None:
+        return 0.0
+    path = config.OTHER_COUNTERS_DIR / config.HAIKU_LEDGER.name
+    try:
+        return float(json.loads(path.read_text(encoding="utf-8"))["usd"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise HaikuStop(f"Cannot read what the other copy of the app has spent ({path}): no Haiku calls until it "
+                        "can be read") from exc
+
+
+def _own_spent() -> float:
+    """USD spent by this copy, over every process and restart (the ledger file). A missing or
     damaged ledger is read back from the call log, never taken as 0: that would lift the spend cap."""
     try:
         return float(json.loads(config.HAIKU_LEDGER.read_text(encoding="utf-8"))["usd"])
@@ -341,9 +362,9 @@ def haiku_cost(usage) -> float:
 
 
 def _record_haiku(rec: dict, usd: float) -> float:
-    """Add one call's cost to the ledger and the call log; returns the new total."""
+    """Add one call's cost to this copy's ledger and call log; returns the new total over both copies."""
     with _ledger_lock:
-        total = haiku_spent() + usd
+        total = _own_spent() + usd
         led = {"usd": round(total, 6), "updated": datetime.now().isoformat(timespec="seconds")}
         tmp = config.HAIKU_LEDGER.with_suffix(".tmp")            # replaced in one step: a crash cannot leave half a file
         tmp.write_text(json.dumps(led), encoding="utf-8")
@@ -353,7 +374,7 @@ def _record_haiku(rec: dict, usd: float) -> float:
                                 "total_usd": led["usd"]}) + "\n")
     global COST_USD
     COST_USD += usd
-    return total
+    return total + _other_spent()
 
 
 def extract_json(text: str) -> str:

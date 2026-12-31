@@ -111,6 +111,13 @@ class Retriever:
             return CrossEncoder(config.RERANK_MODEL, max_length=config.RERANK_MAX_LENGTH,
                                 device=device, model_kwargs=kwargs)
 
+    # -- the two GPU steps (space_app.py runs them on ZeroGPU) ----------------
+    def embed(self, query: str) -> list[list[float]]:
+        return self.embedder.encode([query], normalize_embeddings=True).tolist()
+
+    def score(self, pairs: list[tuple[str, str]]) -> list[float]:
+        return [float(s) for s in self.reranker.predict(pairs, batch_size=8, show_progress_bar=False)]
+
     # -- candidate generation ------------------------------------------------
     def _sparse(self, query: str, filters: dict, n: int) -> list[str]:
         toks = bm25_tokens(query)
@@ -128,7 +135,7 @@ class Retriever:
         return [cid for _, cid in ranked[:n]]
 
     def _dense(self, query: str, filters: dict, n: int) -> list[str]:
-        vec = self.embedder.encode([query], normalize_embeddings=True).tolist()
+        vec = self.embed(query)
         where = _chroma_where({k: v for k, v in filters.items() if k in FILTER_KEYS})
         ranked: list[tuple[float, str]] = []
         for col in self.dense.values():
@@ -153,8 +160,7 @@ class Retriever:
             ids = sorted(ids, key=lambda c: -bm.get(c, 0.0))[:pre_n]
         if not ids:
             return []
-        scores = self.reranker.predict([(query, clean_text(self.chunks[c])) for c in ids],
-                                       batch_size=8, show_progress_bar=False)
+        scores = self.score([(query, clean_text(self.chunks[c])) for c in ids])
         return [{**self.chunks[c], "rerank_score": float(sc)}
                 for sc, c in sorted(zip(scores, ids), key=lambda x: -x[0])]
 
@@ -175,7 +181,7 @@ class Retriever:
             return []
 
         pairs = [(query, clean_text(self.chunks[cid])) for cid in candidates]
-        scores = self.reranker.predict(pairs, batch_size=8, show_progress_bar=False)
+        scores = self.score(pairs)
         order = sorted(zip(scores, candidates), key=lambda x: -x[0])
 
         out, per_doc = [], {}

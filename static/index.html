@@ -511,12 +511,18 @@ function ask(q, wide) {
   // questions run one at a time: no "started" event yet means another one is still running
   queuedId = setTimeout(() => { $("status").textContent = "Another question is being answered. Yours starts right after it."; }, 3000);
 
+  connect(q, wide);
+}
+
+function connect(q, wide) {
   es = new EventSource(`/ask/stream?question=${encodeURIComponent(q)}${wide ? "&wide=true" : ""}`);
   Object.keys(STAGES).forEach((name) => es.addEventListener(name, (m) => {
     if (name === "started") { clearTimeout(queuedId); $("status").textContent = "Working on it."; }
     const e = JSON.parse(m.data);
     addStep(STAGES[name](e), e.t, "active");
   }));
+  // the wait outlasted this request's GPU pass (Hugging Face Space): ask again with a fresh one
+  es.addEventListener("renew", () => { es.close(); connect(q, wide); });
   es.addEventListener("done", (m) => {
     const e = JSON.parse(m.data);
     addStep("Done", e.t);
