@@ -134,6 +134,40 @@ def start_app(fake: FakeLLM) -> tuple[uvicorn.Server, str]:
     return server, f"http://127.0.0.1:{port}"
 
 
+HF_PAGE = """<iframe src="https://demo.hf.space/" style="width:900px;height:900px"></iframe><script>
+addEventListener("message", (e) => {
+  if (e.origin !== "https://demo.hf.space") return;
+  if (e.data === "supports-zerogpu-headers") e.source.postMessage("supports-zerogpu-headers", e.origin);
+  if (e.data === "zerogpu-headers") e.ports[0].postMessage({"x-zerogpu-token": "visitor-token", "x-zerogpu-uuid": "u1"});
+});</script>"""
+
+
+def hf_frame(browser, url: str, expect) -> None:
+    """The page inside a stand-in for huggingface.co: it must ask that page for the visitor's GPU headers and send
+    them with the question. Both sites are answered here, nothing goes out."""
+    config.ON_SPACE = True
+    ctx = browser.new_context()
+    asked = []
+
+    def serve(route):
+        if "/ask/stream" in route.request.url:
+            asked.append(route.request.all_headers())
+        route.fulfill(response=route.fetch(url=route.request.url.replace("https://demo.hf.space", url)))
+    ctx.route("https://huggingface.co/**", lambda r: r.fulfill(body=HF_PAGE, content_type="text/html"))
+    ctx.route("https://demo.hf.space/**", serve)
+    page = ctx.new_page()
+    page.goto("https://huggingface.co/spaces/demo")
+    frame = page.frame_locator("iframe")
+    frame.locator("#code").fill(CODE)
+    frame.locator("#unlock").click()
+    frame.locator("#q").fill(QUESTION)
+    frame.locator("#ask").click()
+    frame.locator("#answerCard").wait_for(state="visible", timeout=20_000)
+    expect(len(asked) == 1 and asked[0].get("x-zerogpu-token") == "visitor-token", "framed: the visitor's GPU headers were not sent")
+    ctx.close()
+    config.ON_SPACE = False
+
+
 def run(out: Path, channel: str) -> list[Path]:
     from playwright.sync_api import sync_playwright
 
@@ -187,7 +221,10 @@ def run(out: Path, channel: str) -> list[Path]:
 
         for size, viewport in (("desktop", DESKTOP), ("mobile", MOBILE)):
             page = new_page(viewport, gate_shot=f"{size}-access-code")
-            shot(page, f"{size}-empty", full=False)
+            shot(page, f"{size}-empty")
+            expect(page.locator(".example").count() == 5, f"{size}: not 5 example questions")
+            page.locator(".example").nth(1).click()
+            expect("overloads a truck" in page.input_value("#q"), f"{size}: the example did not fill the question box")
             ask(page)
             chips = page.locator("#answer .chip")
             expect(not page.locator(".note").count(), f"{size}: unexpected notice on a clean answer")
@@ -235,12 +272,17 @@ def run(out: Path, channel: str) -> list[Path]:
         fake.mode = "error"
         page = new_page(MOBILE)
         ask(page, "#errorCard")
-        shot(page, "mobile-error", full=False)
+        rows = page.locator("#progress > *")
+        expect(rows.count() > 3 and all(len(r.strip().split("\n")) >= 2 for r in rows.all_inner_texts()), "error: empty progress rows")
+        expect(not page.locator("ol#progress").count() and page.is_visible("#progress"), "error: progress is numbered or hidden")
+        expect(not page.is_visible("#examples"), "the examples stayed after a question")
+        shot(page, "mobile-error")
         fake.mode = "ok"
         page.click("#retry")
         page.wait_for_selector("#answerCard", state="visible", timeout=20_000)
         expect(not page.is_visible("#errorCard"), "the error stayed after a successful retry")
         page.context.close()
+        hf_frame(browser, url, expect)
         browser.close()
     server.should_exit = True
     if problems:

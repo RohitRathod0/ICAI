@@ -17,7 +17,7 @@ import sys
 import config
 
 CODE = {p: p for p in ("space_app.py", "app.py", "agent.py", "answer.py", "calc.py", "config.py", "counters.py", "index.py",
-                       "llm.py", "plain_text.py", "refs.py", "retrieve.py", "templates.py", "wide.py", "static/index.html")}
+                       "llm.py", "modal_gpu.py", "plain_text.py", "refs.py", "retrieve.py", "templates.py", "wide.py", "static/index.html")}
 CODE |= {"space/README.md": "README.md", "space/requirements.txt": "requirements.txt"}
 SECRET_WORDS = ("KEY", "TOKEN", "CODE", "SECRET")
 

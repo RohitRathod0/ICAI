@@ -18,4 +18,5 @@ tzdata>=2025.1       # Pacific time for the Gemini daily count (Windows has no t
 fastapi==0.170.1
 uvicorn>=0.30
 httpx>=0.27          # FastAPI TestClient
+modal==1.7.1         # modal_gpu.py only: the Space's second GPU
 playwright==1.66.1   # ui_screenshots.py only

@@ -7,14 +7,17 @@ is used.
 
 Expects two mounts: /icai-index (the private index dataset, read-only; copied to local disk at the start) and
 /state (the private counters bucket: this copy writes /state/space, the laptop writes /state/laptop).
-Secrets: ANTHROPIC_API_KEY, GEMINI_API_KEY, APP_ACCESS_CODE; optional HAIKU_SPEND_CAP_USD. If one is missing,
+Secrets: ANTHROPIC_API_KEY, GEMINI_API_KEY, APP_ACCESS_CODE; optional HAIKU_SPEND_CAP_USD, and MODAL_TOKEN_ID +
+MODAL_TOKEN_SECRET for the second GPU (modal_gpu.py). If one is missing,
 only a page naming it is served: without the access code anyone could spend the API credit.
 """
 from __future__ import annotations
 
 import spaces  # before torch: it replaces torch's CUDA start-up
 
+import base64
 import contextvars
+import json
 import os
 import shutil
 import threading
@@ -38,7 +41,10 @@ import config
 from retrieve import Retriever
 
 REQUIRED = ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "APP_ACCESS_CODE")
-GPU_MAX_S, GPU_IDLE_S = 20, 0.5       # seconds asked for per GPU session; given back after this long without work
+# Seconds asked for per GPU run: ZeroGPU compares them with what the visitor has left and stops a longer run.
+# Measured: 1.3 s for a narrow question, about 0.35 s per further search, plus the sufficiency checks in between
+# (1 to 3 s each), and 1 to 2 s to start. A run takes no more work in its last GPU_MARGIN_S.
+GPU_NARROW_S, GPU_S, GPU_MARGIN_S = 6, 15, 3
 RETRIEVER: Retriever | None = None
 
 
@@ -46,36 +52,60 @@ def gpu_work(kind: str, data) -> list:
     return Retriever.embed(RETRIEVER, data) if kind == "embed" else Retriever.score(RETRIEVER, data)
 
 
-@spaces.GPU(duration=GPU_MAX_S)
-def gpu_session(address, key: bytes) -> None:
-    """Runs in the GPU process: does the jobs the app sends through a local socket. Ends, and so gives the GPU
-    back, when none came for GPU_IDLE_S (an LLM call is running) or before the requested time is over."""
-    t0 = time.time()
+@spaces.GPU(duration=lambda address, key, seconds: seconds)
+def gpu_session(address, key: bytes, seconds: int) -> None:
+    """Runs in the GPU process: does the jobs the app sends through a local socket, until the app closes it or
+    the time asked for is nearly over."""
+    end = time.time() + seconds - GPU_MARGIN_S
     with Client(address, authkey=key) as app_side:
-        while time.time() - t0 < GPU_MAX_S - 5 and app_side.poll(GPU_IDLE_S):
+        while app_side.poll(max(0.0, end - time.time())):
             try:
                 kind, data = app_side.recv()
-            except (EOFError, OSError):           # the question is finished
+            except (EOFError, OSError):           # the searches are finished
                 return
-            t1 = time.time()
+            t0 = time.time()
             try:
-                app_side.send((gpu_work(kind, data), time.time() - t1, None))
+                app_side.send((gpu_work(kind, data), time.time() - t0, None))
             except Exception as exc:
                 app_side.send((None, 0.0, f"{type(exc).__name__}: {exc}"))
 
 
+def visitor() -> str:
+    """Who this request's GPU time is charged to, as ZeroGPU will see it. Says nothing about who the user is."""
+    token = {k.lower(): v for k, v in spaces.zero.context.get().headers.items()}.get("x-ip-token")
+    if not token:
+        return "none"
+    try:
+        part = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (IndexError, ValueError):
+        return "unreadable"
+    if claims.get("error"):
+        print(f"[gpu] the visitor's token carries an error: {str(claims['error'])[:100]}", flush=True)
+    return "user" if claims.get("user") else "anonymous"
+
+
 class Gpu:
-    """The GPU steps of one question. Getting a GPU takes seconds, a search on it about one, so one GPU serves
-    all searches that follow each other. Counts the seconds for the trace; held_s is about what the visitor's
-    daily quota is charged."""
+    """The GPU steps of one question. ZeroGPU limits both the runs and the seconds per visitor, so a question
+    takes one GPU and keeps it from its first search to its last, and gives it back before the answer is
+    written. When ZeroGPU refuses, the rest of the question runs on Modal; if that fails too: GpuBusy."""
 
     def __init__(self):
         self.conn = self.thread = self.error = None
         self.reset()
 
     def reset(self) -> None:
+        """A new question: called in the context of its request."""
         self.close()
-        self.sessions, self.searches, self.work, self.wait, self.held = 0, 0, 0.0, 0.0, 0.0
+        self.seconds, self.path, self.refused, self.visitor = GPU_S, "ZeroGPU", None, visitor()
+        self.runs, self.searches, self.work, self.wait, self.held, self.modal_calls = 0, 0, 0.0, 0.0, 0.0, 0
+
+    def stage(self, event: dict) -> None:
+        """Follows the question's progress: a narrow question needs one search, and no search follows these stages."""
+        if event.get("stage") == "route" and event.get("route") == "narrow":
+            self.seconds = GPU_NARROW_S
+        elif event.get("stage") in ("answering", "mapping", "reducing"):
+            self.close()
 
     def close(self) -> None:
         if self.conn is not None:
@@ -92,7 +122,7 @@ class Gpu:
 
             def hold() -> None:
                 try:
-                    gpu_session(address, key)
+                    gpu_session(address, key, self.seconds)
                 except Exception as exc:                          # no GPU, quota used up, or stopped by ZeroGPU
                     self.error = exc
                     try:
@@ -106,12 +136,12 @@ class Gpu:
             self.thread.start()
             self.conn = listener.accept()
             connected["at"] = time.time()
-        self.sessions += 1
         self.wait += time.time() - t0
 
-    def run(self, kind: str, data) -> list:
-        for _ in range(2):                  # a session that ended while idle: once more in a new one
-            if self.conn is None:
+    def _zero(self, kind: str, data) -> tuple[list, float]:
+        for _ in range(2):                  # a run whose time was over between two searches: once more in a new one
+            opened = self.conn is None
+            if opened:
                 self._open()
             try:
                 self.conn.send((kind, data))
@@ -121,17 +151,46 @@ class Gpu:
                 if self.error is not None:
                     raise self.error
                 continue
+            self.runs += opened
             if error:
                 raise RuntimeError(f"GPU step failed: {error}")
-            self.work += work
-            self.searches += kind != "embed"
-            return out
-        raise RuntimeError("the GPU session ended twice before it answered")
+            return out, work
+        raise RuntimeError("the GPU run ended twice before it answered")
+
+    def _modal(self, kind: str, data) -> tuple[list, float]:
+        if not (os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET")):
+            raise icai.GpuBusy(f"ZeroGPU: {self.refused}. Modal: not set up", self.visitor)
+        import modal_gpu
+
+        try:
+            out = modal_gpu.call(kind, data)
+        except Exception as exc:
+            print(f"[gpu] Modal failed: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+            raise icai.GpuBusy(f"ZeroGPU: {self.refused}. Modal: {type(exc).__name__}", self.visitor) from exc
+        self.modal_calls += 1
+        return out
+
+    def run(self, kind: str, data) -> list:
+        if self.path == "ZeroGPU":
+            try:
+                out, work = self._zero(kind, data)
+            except Exception as exc:
+                self.close()
+                self.path, self.refused = "Modal", f"{type(exc).__name__}: {str(exc)[:160]}"
+                print(f"[gpu] ZeroGPU refused (visitor={self.visitor}): {self.refused}", flush=True)
+        if self.path == "Modal":
+            out, work = self._modal(kind, data)
+        self.work += work
+        self.searches += kind != "embed"
+        return out
 
     def summary(self) -> dict:
         self.close()
-        return {"sessions": self.sessions, "reranks": self.searches, "work_s": round(self.work, 2),
-                "held_s": round(self.held, 2), "wait_s": round(self.wait, 2)}
+        s = {"path": self.path, "visitor": self.visitor, "runs": self.runs, "held_s": round(self.held, 2),
+             "work_s": round(self.work, 2), "wait_s": round(self.wait, 2), "asked_s": self.seconds,
+             "reranks": self.searches, "modal_calls": self.modal_calls, "refused": self.refused}
+        print("[gpu] " + " ".join(f"{k}={v}" for k, v in s.items() if v is not None), flush=True)
+        return s
 
 
 class SpaceRetriever(Retriever):

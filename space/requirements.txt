@@ -13,5 +13,6 @@ openai==3.74.1
 anthropic==2.25.0
 python-dotenv==1.2.4
 tzdata==2026.6
+modal==1.7.1                  # the second GPU (modal_gpu.py)
 fastapi==0.170.1
 uvicorn==0.58.0

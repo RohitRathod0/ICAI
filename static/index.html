@@ -70,14 +70,17 @@
   .num { font-variant-numeric: tabular-nums; }
 
   details > summary { cursor: pointer; font-weight: 600; }
-  ol.progress { list-style: none; margin: 12px 0 0; padding: 0; }
-  ol.progress li { display: grid; grid-template-columns: 10px 40px 1fr; gap: 10px; padding: 5px 0; font-size: 14px; overflow-wrap: anywhere; }
-  ol.progress .t { color: var(--muted); font-variant-numeric: tabular-nums; }
-  ol.progress .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); opacity: .55; margin-top: 7px; }
-  ol.progress li.active .dot { opacity: 1; animation: pulse 1.1s infinite; }
-  ol.progress li.bad .dot { background: var(--err); opacity: 1; }
+  .examples { margin-top: 14px; }
+  .examples .meta { margin: 0 0 8px; }
+  .examples .example { display: block; width: 100%; margin-bottom: 8px; text-align: left; font-weight: 400; white-space: normal; line-height: 1.4; }
+  .progress { margin: 12px 0 0; }
+  .progress .step { display: grid; grid-template-columns: 10px 40px 1fr; gap: 10px; padding: 5px 0; font-size: 14px; overflow-wrap: anywhere; }
+  .progress .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .progress .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); opacity: .55; margin-top: 7px; }
+  .progress .step.active .dot { opacity: 1; animation: pulse 1.1s infinite; }
+  .progress .step.bad .dot { background: var(--err); opacity: 1; }
   @keyframes pulse { 50% { opacity: .2; } }
-  @media (prefers-reduced-motion: reduce) { ol.progress li.active .dot { animation: none; } }
+  @media (prefers-reduced-motion: reduce) { .progress .step.active .dot { animation: none; } }
 
   .answer { overflow-wrap: break-word; }
   .answer > :first-child { margin-top: 0; }
@@ -182,6 +185,16 @@
     </div>
     <p class="meta status"><span id="status" role="status">Most answers take about a minute, long calculations two or more.</span>
       <span class="num hidden" id="timer">0 s</span></p>
+    <div class="examples" id="examples">
+      <p class="meta" id="examplesTitle">Or start from an example:</p>
+      <div role="group" aria-labelledby="examplesTitle">
+        <button class="btn example" type="button">What is the quorum for a general meeting of a private company under the Companies Act, 2013?</button>
+        <button class="btn example" type="button">A transporter overloads a truck and is prosecuted for the same act under two different laws. Can he be punished twice?</button>
+        <button class="btn example" type="button">A machine costs Rs. 10,00,000 with a residual value of Rs. 1,00,000 and a useful life of 9 years. After 3 years its recoverable amount is Rs. 5,00,000. Compute the impairment loss and the revised yearly depreciation under AS 28.</button>
+        <button class="btn example" type="button">How is goodwill treated under AS 14 compared with Ind AS 103?</button>
+        <button class="btn example" type="button">What must an auditor do under SA 570 when there is doubt about the company's ability to continue as a going concern?</button>
+      </div>
+    </div>
   </section>
 
   <section class="card error hidden" id="errorCard" role="alert">
@@ -194,7 +207,7 @@
   <section class="card hidden" id="progressCard">
     <details id="progressDetails" open>
       <summary id="progressTitle">Progress</summary>
-      <ol class="progress" id="progress"></ol>
+      <div class="progress" id="progress" role="list"></div>
     </details>
   </section>
 
@@ -412,6 +425,10 @@ function renderTrace(tr) {
       return `<li>Hop ${h.hop}: ${cov}${acts ? "<br>" + acts : ""}</li>`; }).join("") + "</ul>");
     parts.push(`<h3>References followed</h3><p class="meta">${(tr.nodes_followed || []).map(esc).join(", ") || "none"}</p>`);
   }
+  if (tr.gpu) {
+    const g = tr.gpu, who = { user: "signed in to Hugging Face", anonymous: "not signed in, by IP address" }[g.visitor] || "no visitor known";
+    parts.push(`<h3>Search GPU</h3><p class="meta">${esc(g.path)}: ` + (g.path === "ZeroGPU" ? `${g.runs} run(s), ${g.held_s} s (${who})` : `${g.modal_calls} calls, ${g.work_s} s of work`) + "</p>");
+  }
   if (tr.retrieved) parts.push(`<h3>Chunks sent to the answer step</h3><ul>${tr.retrieved.map((c) => `<li><code>${esc(c)}</code></li>`).join("")}</ul>`);
   $("trace").innerHTML = parts.join("");
 }
@@ -466,9 +483,11 @@ const STAGES = {
   fallback: (e) => `${/^gemini/.test(e.from) ? "Gemini" : esc(e.from)} gave no answer: Claude Haiku is writing it instead`,
 };
 function addStep(html, t, cls) {
-  document.querySelectorAll("#progress li.active").forEach((li) => li.classList.remove("active"));
-  const li = document.createElement("li");
-  li.className = cls || "";
+  if (!html) return;
+  document.querySelectorAll("#progress .active").forEach((step) => step.classList.remove("active"));
+  const li = document.createElement("div");
+  li.className = `step ${cls || ""}`;
+  li.setAttribute("role", "listitem");
   li.innerHTML = `<span class="dot"></span><span class="t">${clock(t ?? (Date.now() - started) / 1000)}</span><span>${html}</span>`;
   $("progress").append(li);
 }
@@ -489,7 +508,7 @@ function fail(title, hint, detail) {
   $("errorMore").open = false;
   show("errorMore", Boolean(detail));
   show("errorCard");
-  $("progressDetails").open = false;
+  $("progressTitle").textContent = "Progress until the error";
   finish("No answer this time.");
 }
 
@@ -502,6 +521,7 @@ function ask(q, wide) {
   $("progressTitle").textContent = "Progress";
   $("progressDetails").open = true;
   show("progressCard");
+  show("examples", false);
   ["errorCard", "answerCard", "traceCard", "coverageCard"].forEach((id) => show(id, false));
   $("status").textContent = "Working on it.";
   started = Date.now();
@@ -514,17 +534,52 @@ function ask(q, wide) {
   connect(q, wide);
 }
 
-function connect(q, wide) {
-  es = new EventSource(`/ask/stream?question=${encodeURIComponent(q)}${wide ? "&wide=true" : ""}`);
-  Object.keys(STAGES).forEach((name) => es.addEventListener(name, (m) => {
-    if (name === "started") { clearTimeout(queuedId); $("status").textContent = "Working on it."; }
-    const e = JSON.parse(m.data);
-    addStep(STAGES[name](e), e.t, "active");
-  }));
-  // the wait outlasted this request's GPU pass (Hugging Face Space): ask again with a fresh one
-  es.addEventListener("renew", () => { es.close(); connect(q, wide); });
-  es.addEventListener("done", (m) => {
-    const e = JSON.parse(m.data);
+// On Hugging Face the page sits in a frame on huggingface.co, which knows who is signed in. Asked for them, it
+// hands out headers that make the search use that visitor's own GPU time (the way Gradio's pages do it). Without
+// them Hugging Face sees only an IP address, whose few runs are soon gone.
+const HF = "https://huggingface.co", framed = location.hostname.endsWith(".hf.space") && window.parent !== window;
+let gpuHeadersOffered = false;
+if (framed) {
+  addEventListener("message", (e) => {
+    if (e.origin === HF && e.source === window.parent && e.data === "supports-zerogpu-headers") gpuHeadersOffered = true;
+  });
+  window.parent.postMessage("supports-zerogpu-headers", HF);
+}
+function gpuHeaders() {
+  if (!gpuHeadersOffered) return Promise.resolve({});
+  return new Promise((resolve) => {
+    const channel = new MessageChannel(), late = setTimeout(() => resolve({}), 4000);
+    channel.port1.onmessage = (e) => { clearTimeout(late); channel.port1.close(); resolve(e.data || {}); };
+    window.parent.postMessage("zerogpu-headers", HF, [channel.port2]);
+  });
+}
+
+// the event stream, read with fetch: EventSource cannot send headers
+async function connect(q, wide) {
+  const abort = new AbortController(), mine = es = { close: () => abort.abort() };
+  const lost = () => { if (es === mine) fail("The connection to the app was lost", "Check that the app is still running, then try again. If it asks for the access code, enter it again."); };
+  try {
+    const r = await fetch(`/ask/stream?question=${encodeURIComponent(q)}${wide ? "&wide=true" : ""}`, { headers: await gpuHeaders(), signal: abort.signal });
+    if (!r.ok) return lost();
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    for (let text = ""; es === mine;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const blocks = (text + value).split("\n\n");
+      text = blocks.pop();
+      for (const block of blocks) {
+        const m = /^event: (.+)\ndata: (.*)$/.exec(block);          // anything else is a keep-alive
+        if (m && es === mine) onEvent(m[1], JSON.parse(m[2]), q, wide);
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") console.warn(e);
+  }
+  lost();
+}
+
+function onEvent(name, e, q, wide) {
+  if (name === "done") {
     addStep("Done", e.t);
     renderAnswer(e.result);
     renderTrace(e.result.trace);
@@ -533,17 +588,21 @@ function connect(q, wide) {
     $("progressTitle").textContent = `Progress (${$("progress").children.length} steps)`;
     $("progressDetails").open = false;
     finish("Done. You can ask another question.");
-  });
-  es.addEventListener("error", (m) => {
-    if (m.data) {                   // the server's error event
-      const e = JSON.parse(m.data);
-      fail(e.title, e.hint, e.message);
-    } else if (es) {                // the connection dropped: do not let EventSource re-ask the question
-      fail("The connection to the app was lost", "Check that the app is still running, then try again. If it asks for the access code, enter it again.");
-    }
-  });
+  } else if (name === "error") {
+    fail(e.title, e.hint, e.message);
+  } else if (name === "renew") {      // the wait for a turn outlasted this request's GPU pass: ask with a fresh one
+    es.close();
+    connect(q, wide);
+  } else if (STAGES[name]) {
+    if (name === "started") { clearTimeout(queuedId); $("status").textContent = "Working on it."; }
+    addStep(STAGES[name](e), e.t, "active");
+  }
 }
 
+document.querySelectorAll(".example").forEach((b) => b.addEventListener("click", () => {
+  $("q").value = b.textContent; $("q").focus();
+  $("status").textContent = "Press Ask, or change the question first.";
+}));
 const askForm = () => ask($("q").value.trim(), $("wide").checked);
 $("ask").addEventListener("click", askForm);
 $("retry").addEventListener("click", () => ask(...last));

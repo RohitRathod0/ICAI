@@ -8,7 +8,9 @@ Question answering over ICAI CA Intermediate and CA Final study material. Answer
 
 The app runs on a free Hugging Face ZeroGPU Space: the same FastAPI app, page and retrieval models as on the laptop. On 20 evaluation questions the Space found the same 12 chunks as the laptop every time.
 
-- **Daily GPU quota:** the search uses the visitor's own free ZeroGPU time: 5 minutes a day when signed in to a free Hugging Face account, 2 minutes without. A question held the GPU for about 1.3 s in the live test, plus the time to get one, so by estimate a signed-in visitor can ask about 100 questions a day. Later in the day the free Gemini calls (20 a day, shared by everyone) run out and Claude Haiku answers.
+- **Daily GPU quota:** the search uses the visitor's own free ZeroGPU time, which is limited in minutes (5 a day when signed in to a free Hugging Face account, 2 without) and in the number of runs. **Sign in and use the link above**, not the bare `hf.space` address: only the page on huggingface.co tells the app's GPU calls who is signed in. A question takes one GPU run, from its first search to its last.
+- **When ZeroGPU refuses,** the same models run on a [Modal](https://modal.com) T4 instead (`modal_gpu.py`), if it is set up. If that fails too, the page says "Temporarily busy"; there is no lower-quality answer without reranking. The Space's log has one `[gpu]` line per question: path, signed in or not, runs and seconds.
+- **Gemini:** the 20 free calls a day are shared by everyone; after that Claude Haiku answers.
 - **Time per question:** 72 to 121 s in the live test, of which routing, planning and searching took 2.5 to 4 s. The rest is Gemini writing the answer.
 - **Sleep:** an unused Space goes to sleep after about two days. The next visit wakes it up; loading the models took about 20 s.
 - **Data:** the index is in a private dataset and the spend and Gemini counters are in a private bucket. The laptop and the Space share the counters, so one `HAIKU_SPEND_CAP_USD` covers both.
@@ -18,6 +20,7 @@ To deploy your own (`HF_TOKEN` with write access in `.env`, account older than 3
 1. `python deploy_space.py setup`, then `index`, then `code`.
 2. In the Space's settings, add the secrets `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `APP_ACCESS_CODE` and `HAIKU_SPEND_CAP_USD`. Until the first three are there, the Space serves only a page that names the missing ones.
 3. Set `COUNTERS_BUCKET=<you>/icai-tutor-counters` in the laptop's `.env` and run `python counters.py`. The Space makes no Haiku calls before it can read the laptop's total. Run it again after an evaluation on the laptop.
+4. Optional, the second GPU: make a [Modal](https://modal.com) account (Starter plan: $30 of compute free each month; it needs a card, so set a workspace budget). Run `python -m modal setup` and `python -m modal deploy modal_gpu.py`, then add the secrets `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` to the Space.
 
 `space_app.py` is the Space's entry point; `space/` holds its settings and package list.
 

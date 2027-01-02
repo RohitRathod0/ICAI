@@ -88,20 +88,24 @@ def citation_label(chunk: dict) -> str:
     return answer_mod.citation_tag({**chunk, "subject": subject_abbr(chunk["subject"])})[1:-1]
 
 
+class GpuBusy(RuntimeError):
+    """On the Space: neither GPU could run the search (space_app.py)."""
+
+    def __init__(self, message: str, visitor: str = ""):
+        super().__init__(message)
+        self.visitor = visitor
+
+
 def friendly_error(exc: Exception) -> dict:
     """{title, hint} in plain words for the page; the technical message is sent next to them."""
     msg, status = str(exc), getattr(exc, "status_code", None)
     if "spend cap" in msg:
         return {"title": "The spending limit for this app has been reached",
                 "hint": "No more answers can be written until the limit (HAIKU_SPEND_CAP_USD) is raised."}
-    if type(exc).__name__.startswith("ZeroGPU"):          # Hugging Face's shared GPU (space_app.py)
-        if "Quota" in type(exc).__name__ or "Duration" in type(exc).__name__:
-            return {"title": "Today's free GPU time is used up",
-                    "hint": "Hugging Face gives every visitor a few GPU minutes a day, more when signed in to a free "
-                            "account. Sign in, or try again tomorrow."}
-        if "Expired" in msg:
-            return {"title": "The search took too long", "hint": "The shared GPU was busy for a while. Ask the question again."}
-        return {"title": "No GPU is free right now", "hint": "The search runs on a shared GPU. Try again in a minute."}
+    if isinstance(exc, GpuBusy):
+        own = ("" if exc.visitor == "user" else " Opening the app on its huggingface.co page while signed in to a free "
+               "account gives you your own GPU time.")
+        return {"title": "Temporarily busy", "hint": "No GPU is free for the search. Retry in a minute." + own}
     if re.search(r"No \w+ key", msg) or status in (401, 403) or "AuthenticationError" in msg:
         return {"title": "The answer model is not set up",
                 "hint": "Its API key is missing or was not accepted. Check the .env file, then restart the app."}
@@ -155,6 +159,15 @@ def build_payload(out: dict, chunks: dict[str, dict], system: str, seconds: floa
 
 def run_question(question: str, retriever, system: str, progress=None, router: bool = False,
                  wide: bool = False) -> dict:
+    """_run_question, and the GPU given back whatever happens."""
+    try:
+        return _run_question(question, retriever, system, progress, router, wide)
+    finally:
+        if gpu := getattr(retriever, "gpu", None):
+            gpu.close()
+
+
+def _run_question(question: str, retriever, system: str, progress, router: bool, wide: bool) -> dict:
     """Answer one question with the chosen system; progress(event) gets the live stages.
     wide=True forces the wide map-reduce path (manual override)."""
     emit = progress or (lambda e: None)
@@ -164,6 +177,11 @@ def run_question(question: str, retriever, system: str, progress=None, router: b
     gpu = getattr(retriever, "gpu", None)       # GPU seconds, counted on the Space only
     if gpu:
         gpu.reset()
+        show = emit
+
+        def emit(event: dict) -> None:
+            gpu.stage(event)
+            show(event)
 
     def on_fallback(info: dict) -> None:
         fallback.update(info)

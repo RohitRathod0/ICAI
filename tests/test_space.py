@@ -109,8 +109,11 @@ def space_app(monkeypatch):
 
         async def __call__(self, *a):
             await self.app(*a)
-    fake = types.SimpleNamespace(GPU=lambda duration: (lambda f: f), zero=types.SimpleNamespace(ZeroGPUMiddleware=Middleware))
-    monkeypatch.setitem(sys.modules, "spaces", fake)
+    who = types.SimpleNamespace(headers={})
+    zero = types.SimpleNamespace(ZeroGPUMiddleware=Middleware, context=types.SimpleNamespace(get=lambda: who))
+    monkeypatch.setitem(sys.modules, "spaces", types.SimpleNamespace(GPU=lambda duration: (lambda f: f), zero=zero))
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
     monkeypatch.setenv("SYSTEM", "spaces")                        # as on Hugging Face
     for name in ("ICAI_COUNTERS_DIR", "ICAI_OTHER_COUNTERS_DIR", "TOKENIZERS_PARALLELISM"):
         monkeypatch.setenv(name, "x")
@@ -122,8 +125,7 @@ def space_app(monkeypatch):
 
 @pytest.fixture
 def gpu(space_app, monkeypatch):
-    """The real session code; the "GPU process" is a thread, the models are stand-ins."""
-    monkeypatch.setattr(space_app, "GPU_IDLE_S", 0.3)
+    """The real run code; the "GPU process" is a thread, the models are stand-ins."""
     r = space_app.SpaceRetriever.__new__(space_app.SpaceRetriever)
     r.gpu = space_app.Gpu()
     vec = types.SimpleNamespace(tolist=lambda: [[1.0]])
@@ -134,46 +136,88 @@ def gpu(space_app, monkeypatch):
     r.gpu.close()
 
 
-def test_searches_in_a_row_share_one_gpu_session(gpu):
+def test_all_searches_of_a_question_share_one_run(gpu):
     for _ in range(3):
         assert gpu.embed("q") == [[1.0]] and gpu.score([("q", "a"), ("q", "b")]) == [0.5, 0.5]
+        time.sleep(0.2)                                           # a sufficiency check in between
+    gpu.gpu.stage({"stage": "answering"})
+    assert gpu.gpu.thread is None                                 # given back before the answer is written
     s = gpu.gpu.summary()
-    assert (s["sessions"], s["reranks"]) == (1, 3) and s["held_s"] < 2
+    assert (s["path"], s["runs"], s["reranks"], s["modal_calls"]) == ("ZeroGPU", 1, 3, 0) and 0.5 < s["held_s"] < 2
     gpu.gpu.reset()
-    assert gpu.gpu.summary()["sessions"] == 0
+    assert gpu.gpu.summary()["runs"] == 0
 
 
-def test_the_gpu_is_given_back_when_idle_and_taken_again(gpu):
+def test_a_narrow_question_asks_for_less_time(gpu, space_app, monkeypatch):
+    asked, real = [], space_app.gpu_session
+    monkeypatch.setattr(space_app, "gpu_session", lambda a, k, s: asked.append(s) or real(a, k, s))
+    for route in ("narrow", "chain"):
+        gpu.gpu.reset()
+        gpu.gpu.stage({"stage": "route", "route": route})
+        gpu.embed("q")
+    assert asked == [space_app.GPU_NARROW_S, space_app.GPU_S]
+
+
+def test_a_run_whose_time_is_over_is_followed_by_a_new_one(gpu, space_app, monkeypatch):
+    monkeypatch.setattr(space_app, "GPU_MARGIN_S", space_app.GPU_S - 0.2)      # takes work for 0.2 s
     gpu.embed("q")
     gpu.gpu.thread.join(2)
-    assert not gpu.gpu.thread.is_alive()                          # an LLM call is running: no GPU held
-    assert gpu.score([("q", "a")]) == [0.5]
-    assert gpu.gpu.summary()["sessions"] == 2
+    assert gpu.score([("q", "a")]) == [0.5] and gpu.gpu.summary()["runs"] == 2
 
 
-def test_a_long_burst_moves_to_a_new_session(gpu, space_app, monkeypatch):
-    monkeypatch.setattr(space_app, "GPU_MAX_S", 5.2)              # a session takes jobs for 0.2 s
-    end = time.time() + 1
-    while time.time() < end:
-        assert gpu.embed("q") == [[1.0]]
-    assert gpu.gpu.summary()["sessions"] >= 3
-
-
-def test_no_gpu_quota_is_reported_and_does_not_hang(gpu, space_app, monkeypatch):
+def _refuse(space_app, monkeypatch):
     class ZeroGPUQuotaExceeded(Exception):
         pass
 
-    def refuse(address, key):
-        raise ZeroGPUQuotaExceeded("0s left")
+    def refuse(*a):
+        raise ZeroGPUQuotaExceeded("You have exceeded your ZeroGPU runs limit")
     monkeypatch.setattr(space_app, "gpu_session", refuse)
-    with pytest.raises(ZeroGPUQuotaExceeded):
+
+
+def test_modal_takes_over_when_zerogpu_refuses(gpu, space_app, monkeypatch, capsys):
+    _refuse(space_app, monkeypatch)
+    monkeypatch.setenv("MODAL_TOKEN_ID", "a"), monkeypatch.setenv("MODAL_TOKEN_SECRET", "b")
+    calls = []
+    monkeypatch.setitem(sys.modules, "modal_gpu", types.SimpleNamespace(
+        call=lambda kind, data: calls.append(kind) or (["ok"], 0.2)))
+    assert gpu.embed("q") == ["ok"] and gpu.score([("q", "a")]) == ["ok"]
+    s = gpu.gpu.summary()
+    assert calls == ["embed", "rerank"] and (s["path"], s["runs"], s["modal_calls"]) == ("Modal", 0, 2)
+    log = capsys.readouterr().out
+    assert log.count("ZeroGPU refused") == 1 and "path=Modal" in log           # asked once, not for every search
+
+
+@pytest.mark.parametrize("modal_set_up", [True, False])
+def test_temporarily_busy_when_both_fail(gpu, space_app, monkeypatch, modal_set_up):
+    _refuse(space_app, monkeypatch)
+    if modal_set_up:
+        monkeypatch.setenv("MODAL_TOKEN_ID", "a"), monkeypatch.setenv("MODAL_TOKEN_SECRET", "b")
+        monkeypatch.setitem(sys.modules, "modal_gpu", types.SimpleNamespace(call=lambda *a: 1 / 0))
+    with pytest.raises(app_mod.GpuBusy) as e:
         gpu.embed("q")
+    shown = app_mod.friendly_error(e.value)
+    assert shown["title"] == "Temporarily busy" and "Retry in a minute" in shown["hint"] and "signed in" in shown["hint"]
 
 
-def test_an_error_on_the_gpu_is_reported(gpu):
-    gpu.__dict__["reranker"] = types.SimpleNamespace(predict=lambda p, **k: 1 / 0)
-    with pytest.raises(RuntimeError, match="ZeroDivisionError"):
-        gpu.score([("q", "a")])
+@pytest.mark.parametrize("claims,expected", [({"user": "u1", "ip": "1.2.3.4"}, "user"), ({"user": None, "ip": "1.2.3.4"}, "anonymous"), (None, "none")])
+def test_visitor_is_logged_without_saying_who(gpu, space_app, capsys, claims, expected):
+    import base64
+    headers = space_app.spaces.zero.context.get().headers
+    if claims is not None:
+        headers["X-IP-Token"] = "h." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".s"
+    gpu.gpu.reset()
+    gpu.gpu.summary()
+    log = capsys.readouterr().out
+    assert f"visitor={expected}" in log and "1.2.3.4" not in log and "u1" not in log
+
+
+def test_the_gpu_is_given_back_when_a_question_fails(monkeypatch):
+    closed = []
+    r = types.SimpleNamespace(gpu=types.SimpleNamespace(close=lambda: closed.append(1)))
+    monkeypatch.setattr(app_mod, "_run_question", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        app_mod.run_question("x", r, "phase5")
+    assert closed == [1]
 
 
 def test_hugging_faces_own_SYSTEM_variable_is_replaced(space_app):
@@ -226,12 +270,6 @@ def test_a_long_wait_for_a_turn_asks_the_page_to_come_again(monkeypatch, on_spac
         first = c.get("/ask/stream?question=x").text
         assert ("event: renew" in first) == on_space and len(ran) == (0 if on_space else 1)
         assert "event: done" in c.get("/ask/stream?question=x").text
-
-
-@pytest.mark.parametrize("name,text,title", [("ZeroGPUQuotaExceeded", "x", "GPU time is used up"), ("ZeroGPUQueueTimeout", "x", "No GPU is free"),
-                                             ("ZeroGPUClientError", "Expired ZeroGPU proxy token", "took too long")])
-def test_gpu_errors_in_plain_words(name, text, title):
-    assert title in app_mod.friendly_error(type(name, (Exception,), {})(text))["title"]
 
 
 def test_upload_list_has_every_module_and_no_private_file():
