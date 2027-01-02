@@ -322,9 +322,7 @@ function withNumbers(res, mark) {
   return text;
 }
 const place = (c) => `${c.source.level} / ${c.source.subject} / ${c.source.chapter_unit} / ${c.source.para}`;
-const refText = (r) => /^Assumed, not in the sources/.test(r)
-  ? ["Unverified assumption:", `${r.replace(/^Assumed, not in the sources:\s*/, "")}. This was not found in the sources. Check it before relying on it.`]
-  : ["Unverified reference:", `${r} is not stated in any source the answer cites. Check it before relying on it.`];
+const refText = (r) => ["Not confirmed:", `${r} was not found in the sources. Check it before relying on it.`];
 function fallbackText(f) {
   const from = /^gemini/.test(f.from) ? "Gemini" : f.from;
   const why = { limit: `${from} has reached its usage limit for now`, unavailable: `${from} is not responding right now`,
@@ -348,6 +346,7 @@ function renderAnswer(res) {
       `<span class="loc">${esc(c.source.chapter_unit)}</span><span class="loc">${esc(c.source.para)}</span></button></li>`).join("") + "</ol>"
     : '<p class="meta">This answer cites no sources, so check it against the study material before relying on it.</p>';
   $("notices").innerHTML = (res.fallback ? `<div class="note info"><strong>Haiku stepped in.</strong> ${esc(fallbackText(res.fallback))}</div>` : "") +
+    (res.trace.verification && res.trace.verification.error ? '<div class="note warn"><strong>Not checked.</strong> The figures and section numbers in this answer could not be checked against the sources this time.</div>' : "") +
     (res.unverified_refs || []).map((r) => { const [head, rest] = refText(r); return `<div class="note warn"><strong>${head}</strong> ${esc(rest)}</div>`; }).join("");
   document.querySelectorAll("#answer .chip, #sources .src").forEach((el) => el.addEventListener("click", () => toggleSnippet(el)));
 }
@@ -426,6 +425,13 @@ function renderTrace(tr) {
       return `<li>Hop ${h.hop}: ${cov}${acts ? "<br>" + acts : ""}</li>`; }).join("") + "</ul>");
     parts.push(`<h3>References followed</h3><p class="meta">${(tr.nodes_followed || []).map(esc).join(", ") || "none"}</p>`);
   }
+  const v = tr.verification;
+  if (v && !v.error) {
+    const n = (k, one, many) => `${k} ${k === 1 ? one : many}`;
+    parts.push(`<h3>Check against the sources</h3><p class="meta">${n(v.checked, "figure or reference", "figures and references")} checked, ` +
+      `${n(v.rewritten, "sentence", "sentences")} rewritten, ${v.flagged} not confirmed.</p>` +
+      (v.repairs.length ? "<ul>" + v.repairs.map((r) => `<li>Searched again: ${esc(r.part)} (+${r.added.length} chunks)</li>`).join("") + "</ul>" : ""));
+  }
   if (tr.gpu) {
     const g = tr.gpu, who = { user: "signed in to Hugging Face", anonymous: "not signed in, by IP address" }[g.visitor] || "no visitor known";
     parts.push(`<h3>Search GPU</h3><p class="meta">${esc(g.path)}: ` + (g.path === "ZeroGPU" ? `${g.runs} run(s), ${g.held_s} s (${who})` : `${g.modal_calls} calls, ${g.work_s} s of work`) + "</p>");
@@ -483,6 +489,9 @@ const STAGES = {
   mapping: (e) => `Read document ${e.done} of ${e.of}` + (e.relevant ? "" : " (not relevant)"),
   reducing: (e) => `Writing the answer from ${e.n_extracts} document extracts`,
   answering: (e) => `Writing the answer from ${e.n_sources} sources`,
+  verifying: () => "Checking every figure and section number against the sources",
+  repairing: (e) => `Searching again for a part the answer could not cover: <em>${esc(e.part)}</em>`,
+  completing: () => "Completing those parts of the answer",
   fallback: (e) => `${/^gemini/.test(e.from) ? "Gemini" : esc(e.from)} gave no answer: Claude Haiku is writing it instead`,
 };
 function addStep(html, t, cls) {
@@ -568,6 +577,7 @@ async function connectGradio(q, wide, mine, lost) {
     const e = m.type === "data" && m.data[0];
     if (!e || e.n <= seen) continue;                                // the last event comes twice
     seen = e.n;
+    if (e.event === "gpu_pass") { (await loadGradio()).predict("/gpu_pass", { id: e.data.id }).catch(console.warn); continue; }   // a late search needs a new GPU pass
     onEvent(e.event, e.data, q, wide);
   }
   lost();

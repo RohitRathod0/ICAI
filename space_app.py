@@ -45,7 +45,9 @@ REQUIRED = ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "APP_ACCESS_CODE")
 # Seconds asked for per GPU run: ZeroGPU compares them with what the visitor has left and stops a longer run.
 # Measured: 1.3 s for a narrow question, about 0.35 s per further search, plus the sufficiency checks in between
 # (1 to 3 s each), and 1 to 2 s to start. A run takes no more work in its last GPU_MARGIN_S.
-GPU_NARROW_S, GPU_S, GPU_MARGIN_S = 6, 15, 3
+# A question with many sufficiency checks used up 15 s and took a second run, so it asks for 25; only the time really
+# held counts. The searches for parts the answer left uncovered (verify.py) come after the answer: a short run of their own.
+GPU_NARROW_S, GPU_S, GPU_REPAIR_S, GPU_MARGIN_S = 6, 25, 8, 3
 RETRIEVER: Retriever | None = None
 
 
@@ -93,20 +95,24 @@ class Gpu:
 
     def __init__(self):
         self.conn = self.thread = self.error = None
+        self.fresh_pass = None              # set by app.start_question: asks the page for a new GPU pass
         self.reset()
 
     def reset(self) -> None:
         """A new question: called in the context of its request."""
         self.close()
         self.seconds, self.path, self.refused, self.visitor = GPU_S, "ZeroGPU", None, visitor()
+        self.pass_old = False
         self.runs, self.searches, self.work, self.wait, self.held, self.modal_calls = 0, 0, 0.0, 0.0, 0.0, 0
 
     def stage(self, event: dict) -> None:
         """Follows the question's progress: a narrow question needs one search, and no search follows these stages."""
         if event.get("stage") == "route" and event.get("route") == "narrow":
             self.seconds = GPU_NARROW_S
-        elif event.get("stage") in ("answering", "mapping", "reducing"):
+        elif event.get("stage") in ("answering", "mapping", "reducing", "completing"):
             self.close()
+        elif event.get("stage") == "repairing" and self.conn is None:
+            self.seconds, self.pass_old = GPU_REPAIR_S, True        # the answer took longer than the 60 s a pass lasts
 
     def close(self) -> None:
         if self.conn is not None:
@@ -117,6 +123,8 @@ class Gpu:
             self.thread = None
 
     def _open(self) -> None:
+        context = self.fresh_pass() if self.pass_old and self.fresh_pass else None
+        self.pass_old = False
         t0, key, self.error = time.time(), os.urandom(16), None
         with Listener(authkey=key) as listener:
             address, connected = listener.address, {}
@@ -133,7 +141,7 @@ class Gpu:
                 self.held += time.time() - connected.get("at", time.time())
 
             # in a copy of the request's context, which tells ZeroGPU who is asking
-            self.thread = threading.Thread(target=contextvars.copy_context().run, args=(hold,), daemon=True)
+            self.thread = threading.Thread(target=(context or contextvars.copy_context()).run, args=(hold,), daemon=True)
             self.thread.start()
             self.conn = listener.accept()
             connected["at"] = time.time()

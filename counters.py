@@ -31,7 +31,11 @@ def sync() -> bool:
         _api.batch_bucket_files(config.COUNTERS_BUCKET, add=[(p, f"laptop/{p.name}") for p in own if p.exists()])
         config.OTHER_COUNTERS_DIR.mkdir(parents=True, exist_ok=True)
         _api.download_bucket_files(config.COUNTERS_BUCKET,
-                                   [(f"space/{f}", config.OTHER_COUNTERS_DIR / f) for f in FILES])
+                                   [(f"space/{f}", config.OTHER_COUNTERS_DIR / f"{f}.new") for f in FILES])
+        for f in FILES:               # in one step: another run on this laptop may be reading the file now
+            new = config.OTHER_COUNTERS_DIR / f"{f}.new"
+            if new.exists():
+                os.replace(new, config.OTHER_COUNTERS_DIR / f)
         return True
     except Exception as exc:          # the hub is down or the token is wrong: say so and keep the last copy
         print(f"[counters] not synced with {config.COUNTERS_BUCKET}: {type(exc).__name__}: {str(exc)[:200]}")

@@ -17,7 +17,7 @@ import sys
 import config
 
 CODE = {p: p for p in ("space_app.py", "app.py", "agent.py", "answer.py", "calc.py", "config.py", "counters.py", "index.py",
-                       "llm.py", "modal_gpu.py", "plain_text.py", "refs.py", "retrieve.py", "space_gradio.py", "templates.py", "wide.py",
+                       "llm.py", "modal_gpu.py", "plain_text.py", "refs.py", "retrieve.py", "space_gradio.py", "templates.py", "verify.py", "wide.py",
                        "static/index.html", "static/gradio_client.js")}
 CODE |= {"space/README.md": "README.md", "space/requirements.txt": "requirements.txt"}
 SECRET_WORDS = ("KEY", "TOKEN", "CODE", "SECRET")

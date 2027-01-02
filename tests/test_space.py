@@ -1,4 +1,5 @@
 """The Hugging Face Space version: shared counters, cookie inside the frame, GPU calls, upload list."""
+import contextvars
 import json
 import sys
 import threading
@@ -163,6 +164,25 @@ def test_a_run_whose_time_is_over_is_followed_by_a_new_one(gpu, space_app, monke
     gpu.embed("q")
     gpu.gpu.thread.join(2)
     assert gpu.score([("q", "a")]) == [0.5] and gpu.gpu.summary()["runs"] == 2
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_a_search_after_the_answer_runs_in_the_pages_new_pass(gpu, space_app, monkeypatch, fresh):
+    """A GPU pass lasts 60 s from the request, the answer takes longer: the page sends a new request."""
+    who, seen = contextvars.ContextVar("who", default="old pass"), []
+    real, new = space_app.gpu_session, contextvars.copy_context()
+    new.run(who.set, "new pass")
+    monkeypatch.setattr(space_app, "gpu_session", lambda a, k, s: seen.append((who.get(), s)) or real(a, k, s))
+    gpu.gpu.fresh_pass = lambda: new if fresh else None
+    gpu.embed("q")
+    for stage in ("answering", "verifying", "repairing"):
+        gpu.gpu.stage({"stage": stage})
+    gpu.embed("part 1")
+    gpu.gpu.stage({"stage": "repairing"})                         # the second part: same run
+    gpu.score([("part 2", "a")])
+    gpu.gpu.stage({"stage": "completing"})
+    assert gpu.gpu.thread is None and gpu.gpu.summary()["runs"] == 2
+    assert seen == [("old pass", space_app.GPU_S), ("new pass" if fresh else "old pass", space_app.GPU_REPAIR_S)]
 
 
 def _refuse(space_app, monkeypatch):

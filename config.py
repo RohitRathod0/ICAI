@@ -156,7 +156,7 @@ SONNET_BATCH_PRICE_OUT = 5.00 / 1e6
 SONNET_BATCH_MAX_TOKENS = 2500
 HAIKU_CALL_LOG = COUNTERS_DIR / "haiku_calls.jsonl"
 HAIKU_ROLE_MAX_TOKENS = {"answer": 2500, "reduce": 4000, "plan": 2500, "sufficiency": 1200,
-                         "judge": 1000, "router": 300, "map": 600}
+                         "judge": 1000, "router": 300, "map": 600, "verify": 3500, "repair": 2500}
 HAIKU_RETRY_ROLES = ("answer", "reduce", "map")   # a cut reply is retried once at HAIKU_RETRY_MAX_TOKENS
 HAIKU_RETRY_MAX_TOKENS = 4000
 # HAIKU_ANSWER_THINKING=1: adaptive thinking for the answer role only (every other role keeps it
@@ -173,7 +173,7 @@ HAIKU_KEEP_TRUNCATED_ROLES = ("answer", "reduce", "map")
 # the caller fall back (planner: bare question; sufficiency: covered; router: non-wide; judge:
 # score missing, excluded from the means and counted). Only API errors, refusals and the spend
 # cap stop a run.
-HAIKU_JSON_ROLES = ("plan", "sufficiency", "router", "judge")
+HAIKU_JSON_ROLES = ("plan", "sufficiency", "router", "judge", "verify", "repair")
 # ANSWER_PROMPT=v2 adds two rules to the answer prompt (compute in full; cite only source facts).
 # v3 = rules/rates/thresholds from the sources only, arithmetic always completed (answer.SYSTEM_V3).
 # v4 = v3 + calculator (calc.py) + method templates (templates.py) + checklist (answer.SYSTEM_V4).
@@ -208,12 +208,17 @@ APP_ANSWER_TIMEOUT_S = float(os.environ.get("APP_ANSWER_TIMEOUT_S", "120"))
 # On the Space, the pass that lets a request use the GPU ends 60 s after the request came in. One that
 # waited longer than this for its turn is told to come again ("renew"), so its searches fit in the pass.
 SPACE_MAX_WAIT_S = 10
+GPU_PASS_WAIT_S = 8                                   # the page's reply when a late search needs a new pass
 APP_SNIPPET_CHARS = 600                               # source text shown when a citation chip opens
 ROUTER_REASONING_EFFORT = "low"     # route(): one small JSON {route, concepts}
 ROUTER_MAX_TOKENS = 4000            # below the NVIDIA floor on purpose; a cut reply retries once with it
 # app: route each question: narrow -> baseline, everything else -> SYSTEM (wide.py only with the page's
 # wide-mode checkbox). ROUTER=0: always SYSTEM.
 APP_ROUTER = os.environ.get("ROUTER", "1") == "1"
+# app: check every answer's figures and references, repair the parts it calls "not covered" (verify.py), and use
+# the newer sufficiency and framework rules. QUALITY_PASS=0: the system as evaluated, which is what eval.py runs.
+APP_QUALITY_PASS = os.environ.get("QUALITY_PASS", "1") == "1"
+VERIFY_MODEL = HAIKU_MODEL
 
 # --- Wide questions (wide.py) ----------------------------------------------
 WIDE_MAX_DOCS = 20              # documents kept after breadth retrieval

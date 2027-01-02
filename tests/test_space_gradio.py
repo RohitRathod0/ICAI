@@ -62,11 +62,14 @@ def site():
     def run_question(q, retriever, system, progress, router, wide):
         ran.append((q, wide, VISITOR.get()))
         progress({"stage": "routing"})
+        if q == "repair":                                     # a search after the answer: in the page's new request
+            new = retriever.gpu.fresh_pass()
+            return {"answer": new.run(VISITOR.get) if new else "no new pass"}
         if q == "fail":
             raise app_mod.GpuBusy("ZeroGPU: refused. Modal: not set up", "anonymous")
         return {"answer": "42"}
     mp.setattr(app_mod, "run_question", run_question)
-    web = space_gradio.mount(app_mod.create_app(SimpleNamespace(chunks={}), "phase5"), VISITOR.get)
+    web = space_gradio.mount(app_mod.create_app(SimpleNamespace(chunks={}, gpu=SimpleNamespace()), "phase5"), VISITOR.get)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -95,6 +98,17 @@ def test_a_question_runs_as_the_visitor_who_asked(site):
     events = ask(site, " What is 6 x 7? ")
     assert [e["event"] for e in events] == ["started", "routing", "done"] and [e["n"] for e in events] == [1, 2, 3]
     assert events[-1]["data"]["result"] == {"answer": "42"} and site.ran == [("What is 6 x 7?", False, "user")]
+
+
+@pytest.mark.parametrize("replies", [True, False])
+def test_the_page_gives_a_new_gpu_pass_for_a_late_search(site, monkeypatch, replies):
+    monkeypatch.setattr(config, "GPU_PASS_WAIT_S", 10 if replies else 0.3)
+    last, c = None, client(site)
+    for last in c.submit(question="repair", wide=False, api_name="/ask"):
+        if last["event"] == "gpu_pass" and replies:
+            assert client(site, "user, later").predict(id=last["data"]["id"], api_name="/gpu_pass") == {"used": True}
+    assert last["data"]["result"]["answer"] == ("user, later" if replies else "no new pass")
+    assert not site.web.state.passes and c.predict(id="unknown", api_name="/gpu_pass") == {"used": False}
 
 
 def test_busy_reaches_the_page_as_an_error_event(site):

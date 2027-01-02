@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 import app as app_mod
 import config
+import fake_check
 import llm
 import refs
 
@@ -62,6 +63,8 @@ def fake_llm(monkeypatch):
     def chat(messages, model=None, json_mode=False, max_tokens=None, **kw):
         system = messages[0]["content"]
         base = {"prompt_tokens": 10, "completion_tokens": 5, "seconds": 0.01, "finish_reason": "stop"}
+        if kw.get("role") == "verify":
+            return fake_check.reply(messages)
         if system.startswith(PLANNER_HEAD):
             return {**base, "text": json.dumps({"sub_questions": [
                 {"query": "Goodwill under Ind AS 103", "level": "CA Final", "subjects": [], "framework": "Ind AS"},
@@ -131,9 +134,10 @@ def test_ask_phase5_payload_citations_and_unverified_refs(fake_llm):
                                       "chapter_unit": "Ch 13-U2", "para": "para 5.5"}
     assert res["fallback"] is None and res["answered_by"] == {"model": GEMINI, "name": "Gemini Helium"}
     assert "[Final / FR / Ch 13-U2 / para 5.5]" in res["answer"] and "[1]" not in res["answer"]
-    assert "Unverified reference" not in res["answer"]          # moved to unverified_refs
+    assert "See also Section 999 (not confirmed by the sources)." in res["answer"]
     assert res["unverified_refs"] == ["Section 999"]
     tr = res["trace"]
+    assert tr["verification"]["checked"] == tr["verification"]["flagged"] == 1
     assert tr["system"] == "phase5" and tr["n_checks"] == 2 and tr["rewrites"] == ["double jeopardy section 26"]
     assert "gca" in tr["retrieved"] and fake_llm["suff"] == 2
 
@@ -152,7 +156,7 @@ def test_stream_event_order_and_final_payload(fake_llm):
     names = [e for e, _ in evs]
     assert names == ["started", "planning", "sub_questions", "retrieving", "retrieving",
                      "sufficiency", "sufficiency", "rewriting",
-                     "sufficiency", "sufficiency", "answering", "done"]
+                     "sufficiency", "sufficiency", "answering", "verifying", "done"]
     data = dict(enumerate(d for _, d in evs))
     assert [d["sub"] for e, d in evs if e == "retrieving"] == [1, 2]
     assert [d["status"] for e, d in evs if e == "sufficiency"] == ["checking", "checked", "checking", "checked"]
@@ -183,11 +187,11 @@ def test_stream_following_refs_event(fake_llm, monkeypatch):
 def test_stream_baseline_and_phase4_stages(fake_llm):
     with _client("baseline") as c:
         names = [e for e, _ in _events(c.get("/ask/stream", params={"question": "Q"}).text)]
-    assert names == ["started", "retrieving", "answering", "done"]
+    assert names == ["started", "retrieving", "answering", "verifying", "done"]
     with _client("phase4") as c:
         evs = _events(c.get("/ask/stream", params={"question": "Q"}).text)
     names = [e for e, _ in evs]
-    assert names == ["started", "planning", "sub_questions", "retrieving", "retrieving", "answering", "done"]
+    assert names == ["started", "planning", "sub_questions", "retrieving", "retrieving", "answering", "verifying", "done"]
     assert fake_llm["suff"] == 0 and evs[-1][1]["result"]["trace"]["system"] == "phase4"
 
 
@@ -263,7 +267,7 @@ def test_any_gemini_error_is_answered_by_haiku_with_a_notice(fake_llm, monkeypat
     assert evs[-1][0] == "done" and res["fallback"] == info and res["citations"]
     assert res["answered_by"] == {"model": "claude-haiku-5-5", "name": "Claude Haiku"}
     assert [{k: d[k] for k in info} for e, d in evs if e == "fallback"] == [info]
-    assert calls[-2:] == [(GEMINI, 1), ("claude-haiku-5-5", None)]          # one try, no back-off wait
+    assert calls[-3:-1] == [(GEMINI, 1), ("claude-haiku-5-5", None)]        # one try, no back-off wait; then the check
 
 
 @pytest.mark.parametrize("text, finish", [("", "stop"), ("  \n", None), ("Half an ans", "length"), ("x", "content_filter")])
@@ -295,9 +299,30 @@ def test_one_gemini_call_writes_the_answer_on_every_route(fake_llm, monkeypatch,
     with _client(router=True) as c:
         res = c.post("/ask", json={"question": "Q"}).json()
     assert res["trace"]["route"] == route and res["coverage"] is None           # wide: the Phase 5 path, not wide.py
-    assert [c for c in calls if c[1] == GEMINI] == [("answer", GEMINI)] == calls[-1:]
+    assert [c for c in calls if c[1] == GEMINI] == [("answer", GEMINI)] == calls[-2:-1]
+    assert calls[-1][0] == "verify"
     assert {m for r, m in calls if r != "answer"} == {"claude-haiku-5-5"}
     assert ("plan" in {r for r, _ in calls}) is (route != "narrow")
+
+
+def test_an_evaluation_run_is_not_checked_and_keeps_its_prompts(fake_llm, monkeypatch):
+    """eval.py never passes checked=True: same prompts, same string-match warnings, no extra call."""
+    import agent
+    import answer
+    inner, seen = llm.chat, []
+
+    def chat(messages, role=None, **kw):
+        seen.append((role, messages[0]["content"]))
+        return inner(messages, role=role, **kw)
+    monkeypatch.setattr(llm, "chat", chat)
+    out = agent.run("Q", FakeRetriever(), loop=True)
+    assert "verify" not in {r for r, _ in seen} and out["ungrounded_refs"] and "verification" not in out["trace"]
+    assert {s for r, s in seen if r == "sufficiency"} == {agent.SUFFICIENCY}
+    assert not any(answer.FRAMEWORK_RULE in s for _, s in seen)
+    seen.clear()
+    agent.run("Q", FakeRetriever(), loop=True, checked=True)
+    assert {s for r, s in seen if r == "sufficiency"} == {agent.SUFFICIENCY_CHECKED} != {agent.SUFFICIENCY}
+    assert any(answer.FRAMEWORK_RULE in s for r, s in seen if r == "answer")
 
 
 def test_no_fallback_outside_the_app(fake_llm, monkeypatch):

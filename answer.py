@@ -63,6 +63,10 @@ NO_LATEX = ("\n- Write formulas and figures as plain text, e.g. 1,03,500 x 15/11
             "Never use LaTeX commands or $ signs around a formula.")
 SYSTEM_V1 = SYSTEM
 SYSTEM = SYSTEMS[config.ANSWER_PROMPT]
+# The app's prompt (checked=True): the framework follows from the question's level instead of being left open.
+_FRAMEWORKS = re.compile(r"- AS \(CA Inter, .*")
+FRAMEWORK_RULE = """- AS (CA Inter, Accounting Standards) and Ind AS (CA Final) are different frameworks. Never mix them. Take the framework from the question: AS when it is a CA Inter question, names an AS or says the entity follows AS; Ind AS when it is a CA Final question, names an Ind AS or says Ind AS applies. If an accounting question does not show which one, or asks for a comparison, state both briefly, each labelled, as far as the sources cover them. If the sources cover only one, say which one the answer follows."""
+SYSTEM_CHECKED = _FRAMEWORKS.sub(lambda _: FRAMEWORK_RULE, SYSTEM)
 
 
 def citation_parts(c: dict) -> tuple[str, str, str, str]:
@@ -144,23 +148,41 @@ def _extra_prompt(units: list[list[dict]], checklist: list[str]) -> str:
 
 
 def generate(question: str, chunks: list[dict], model: str = config.LLM_MODEL, retriever=None,
-             checklist: list[str] | None = None, on_fallback=None) -> dict:
+             checklist: list[str] | None = None, on_fallback=None, checked: bool = False, progress=None) -> dict:
     """retriever (to look up method templates) and checklist (Phase 5's sub-questions) are used by
     the v4 prompt only. on_fallback: see llm.with_haiku_fallback; the prompt is built again for Haiku,
-    which has its own source budget."""
-    return llm.with_haiku_fallback(
-        lambda m, **kw: _generate(question, chunks, m, retriever, checklist, **kw), model, on_fallback)
+    which has its own source budget. checked (the app): verify.py checks the answer's figures and references and
+    repairs the parts it calls uncovered, in place of the string-match warnings; progress gets its stages."""
+    out = llm.with_haiku_fallback(
+        lambda m, **kw: _generate(question, chunks, m, retriever, checklist, checked=checked, **kw), model, on_fallback)
+    if checked:
+        by_id = {c["chunk_id"]: c for c in chunks}
+        apply_check(out, question, [by_id[i] for i in out["sources_sent"]], retriever, progress)
+    return out
+
+
+def apply_check(out: dict, question: str, sources: list[dict], retriever, progress=None) -> dict:
+    """verify.finish on an answer (generate's or wide.py's result), written back into it."""
+    import verify
+
+    done = verify.finish(question, out["raw_answer"] or "", sources, retriever, progress)
+    text, citations = resolve_citations(done["raw"], done["chunks"])
+    out.update({"raw_answer": done["raw"], "answer": text, "citations": citations, "ungrounded_refs": done["flagged"],
+                "sources_sent": [c["chunk_id"] for c in done["chunks"]], "verification": done["report"],
+                "check_tokens": done["tokens"]})
+    return out
 
 
 def _generate(question: str, chunks: list[dict], model: str, retriever, checklist: list[str] | None,
-              **chat_kw) -> dict:
+              checked: bool = False, **chat_kw) -> dict:
     v4 = config.ANSWER_PROMPT == "v4"
     units = find_templates(question, retriever, chunks) if v4 and retriever is not None else []
     checklist = (checklist or []) if v4 else []
     extra = _extra_prompt(units, checklist)
     user, sent = build_user_prompt(question, chunks, model=model, extra=extra)
     optional = llm.provider_of(model) in llm.FALLBACK_PROVIDERS          # Gemini or NVIDIA: one call per question
-    system = SYSTEM + (NO_LATEX if optional else "")
+    base = SYSTEM_CHECKED if checked else SYSTEM
+    system = base + (NO_LATEX if optional else "")
     resp = llm.chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
                     model=model, role="answer", **chat_kw)
     retried = False
@@ -171,7 +193,7 @@ def _generate(question: str, chunks: list[dict], model: str, retriever, checklis
         user2, sent2 = build_user_prompt(question, sent, budget, extra=extra)
         if len(sent2) < len(sent):
             first = resp
-            resp = llm.chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": user2}],
+            resp = llm.chat([{"role": "system", "content": base}, {"role": "user", "content": user2}],
                             model=model, max_tokens=config.RETRY_OUTPUT_TOKENS, role="answer", **chat_kw)
             for key in ("prompt_tokens", "completion_tokens", "seconds"):
                 resp[key] += first[key]
@@ -180,10 +202,10 @@ def _generate(question: str, chunks: list[dict], model: str, retriever, checklis
     text, calc_stats = calc.render(resp["text"]) if v4 else (resp["text"], None)
     raw = normalize_citation_marks(from_latex(text))
     answer, citations = resolve_citations(raw, chunks)
-    ungrounded = ungrounded_references(raw, chunks)
+    ungrounded = [] if checked else ungrounded_references(raw, chunks)
     answer = flag_ungrounded(answer, ungrounded)
     # Listed in unverified_refs only, not appended to the answer text the judge reads.
-    ungrounded = ungrounded + assumed_rules(raw, chunks, question)
+    ungrounded = ungrounded + ([] if checked else assumed_rules(raw, chunks, question))
     step = {"calc": calc_stats, "templates": [[c["chunk_id"] for c in u] for u in units],
             "checklist": checklist, "model_text": resp["text"]} if v4 else None
     return {"answer": answer, "raw_answer": raw, "citations": citations, "llm": resp,

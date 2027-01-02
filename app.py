@@ -4,7 +4,8 @@
                                            fallback, answered_by}
     GET  /ask/stream?question=...      -> Server-Sent Events: routing, route, planning, sub_questions,
                                           retrieving, sufficiency, following_refs / rewriting,
-                                          answering, then done (the /ask payload) or error.
+                                          answering, verifying, repairing (per uncovered part),
+                                          completing, then done (the /ask payload) or error.
                                           A "wide" question instead streams breadth_retrieving,
                                           docs_found, mapping (doc i/N), reducing. "fallback": the
                                           answer model failed and Haiku takes over. "renew" (Space only):
@@ -40,6 +41,7 @@ import hmac
 import json
 import queue
 import re
+import secrets
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
@@ -188,20 +190,22 @@ def _run_question(question: str, retriever, system: str, progress, router: bool,
         emit({"stage": "fallback", **info})
 
     if wide:
-        out = agent.run(question, retriever, progress=emit, wide=True, on_fallback=on_fallback)
+        out = agent.run(question, retriever, progress=emit, wide=True, on_fallback=on_fallback, checked=config.APP_QUALITY_PASS)
         out["trace"]["retrieved"] = out["retrieved"]
     elif system == "baseline":
         emit({"stage": "retrieving", "sub": 1, "of": 1, "query": question})
         rtrace: dict = {}
         chunks = retriever.retrieve(question, None, config.FINAL_K, rtrace)
         emit({"stage": "answering", "n_sources": len(chunks)})
-        out = answer_mod.generate(question, chunks, model=model, retriever=retriever, on_fallback=on_fallback)
+        out = answer_mod.generate(question, chunks, model=model, retriever=retriever, on_fallback=on_fallback,
+                                  checked=config.APP_QUALITY_PASS, progress=emit)
         out["trace"] = {"retrieval": rtrace, "retrieved": [c["chunk_id"] for c in chunks],
                         "sources_dropped": len(chunks) - len(out["sources_sent"]),
-                        "retried_truncated": out["retried_truncated"], "ungrounded_refs": out["ungrounded_refs"]}
+                        "retried_truncated": out["retried_truncated"], "ungrounded_refs": out["ungrounded_refs"],
+                        **({"verification": out["verification"]} if "verification" in out else {})}
     else:
         out = agent.run(question, retriever, loop=(system == "phase5"), progress=emit, routed=router,
-                        on_fallback=on_fallback, answer_model=model, wide_route=False)
+                        on_fallback=on_fallback, answer_model=model, wide_route=False, checked=config.APP_QUALITY_PASS)
         out["trace"]["retrieved"] = out["retrieved"]
     if gpu:
         out["trace"]["gpu"] = gpu.summary()
@@ -320,6 +324,7 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
     app.state.router = router
     app.state.gate = gate = AccessGate(config.APP_ACCESS_CODE)
     app.state.gradio = False               # True on the Space: questions go through Gradio (space_gradio.py)
+    app.state.passes = {}                  # GPU passes the page was asked for (start_question, space_gradio.py)
     app.state.lock = threading.Lock()      # one question at a time: the models share one GPU
 
     @contextmanager
@@ -373,8 +378,9 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
             except llm.DailyLimitError as exc:
                 raise HTTPException(503, f"LLM provider limit reached: {exc}") from exc
 
-    def start_question(q: str, wide: bool) -> queue.Queue:
-        """Answer in a thread; the queue gets (event, data) pairs, the last one done, error or renew."""
+    def start_question(q: str, wide: bool, page: bool = False) -> queue.Queue:
+        """Answer in a thread; the queue gets (event, data) pairs, the last one done, error or renew.
+        page: the asker is the Space's page, which answers a "gpu_pass" event with a new GPU pass."""
         events: queue.Queue = queue.Queue()
         t0 = time.time()
 
@@ -384,8 +390,22 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
         def progress(event: dict) -> None:
             events.put((event["stage"], {**event, "t": now()}))
 
+        def fresh_pass():
+            """The context of a new request by the same visitor, or None: a GPU pass lasts 60 s, an answer longer."""
+            key, answer = secrets.token_hex(16), queue.Queue()
+            app.state.passes[key] = answer
+            events.put(("gpu_pass", {"id": key}))
+            try:
+                return answer.get(timeout=config.GPU_PASS_WAIT_S)
+            except queue.Empty:
+                return None
+            finally:
+                app.state.passes.pop(key, None)
+
         def work() -> None:
             with turn():
+                if gpu := getattr(app.state.retriever, "gpu", None):
+                    gpu.fresh_pass = fresh_pass if page else None
                 if config.ON_SPACE and time.time() - t0 > config.SPACE_MAX_WAIT_S:
                     events.put(("renew", {}))
                     return

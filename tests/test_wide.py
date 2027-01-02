@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 import agent
 import app as app_mod
 import config
+import fake_check
 import llm
 import refs
 import wide
@@ -70,6 +71,8 @@ def fake_chat_factory(route="wide", concepts=CONCEPTS, not_relevant=("d05",), fa
     def chat(messages, model=None, json_mode=False, max_tokens=None, **kw):
         system, user = messages[0]["content"], messages[-1]["content"]
         base = {"prompt_tokens": 10, "completion_tokens": 5, "seconds": 0.01, "finish_reason": "stop"}
+        if kw.get("role") == "verify":
+            return fake_check.reply(messages)
         if system.startswith(ROUTER_HEAD):
             state["calls"]["router"] += 1
             return {**base, "text": json.dumps({"route": route, "concepts": concepts})}
@@ -248,7 +251,7 @@ def test_app_stream_wide_event_order_and_payload(fake_refs, monkeypatch):
         evs = _events(c.get("/ask/stream", params={"question": "Related parties across all frameworks?", "wide": True}).text)
     names = [e for e, _ in evs]
     assert names == (["started", "routing", "route"] + ["breadth_retrieving"] * 3 + ["docs_found"]
-                     + ["mapping"] * 20 + ["reducing", "done"])
+                     + ["mapping"] * 20 + ["reducing", "verifying", "done"])
     assert evs[2][1]["route"] == "wide" and evs[6][1] == {**evs[6][1], "found": 24, "mapped": 20}
     res = evs[-1][1]["result"]
     assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds", "fallback",

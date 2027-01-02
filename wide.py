@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import config
 import llm
-from answer import (citation_tag, flag_ungrounded, normalize_citation_marks, references_in,
+from answer import (apply_check, citation_tag, flag_ungrounded, normalize_citation_marks, references_in,
                     resolve_citations, ungrounded_references)
 
 RRF_K = 60
@@ -267,7 +267,7 @@ def coverage_note(cov: dict) -> str:
 
 # ---------------------------------------------------------------- the path
 def run_wide(question: str, concepts: list[dict], retriever, answer: bool = True, progress=None,
-             on_fallback=None) -> dict:
+             on_fallback=None, checked: bool = False) -> dict:
     """Breadth retrieval -> map -> reduce -> coverage. Returns the same keys as agent.run."""
     emit = progress or (lambda e: None)
     t0 = time.time()
@@ -285,7 +285,12 @@ def run_wide(question: str, concepts: list[dict], retriever, answer: bool = True
     sources = red["sources"]
     raw = red["raw"]
     text, citations = resolve_citations(raw, sources)
-    ungrounded = ungrounded_references(raw, sources)
+    ungrounded = [] if checked else ungrounded_references(raw, sources)
+    done = {}
+    if checked and sources:
+        done = apply_check({"raw_answer": raw}, question, sources, retriever, emit)
+        raw, text, citations, ungrounded = done["raw_answer"], done["answer"], done["citations"], done["ungrounded_refs"]
+        sources = [retriever.chunks[c] for c in done["sources_sent"]]
     cov = coverage(docs, maps, found, {c["chunk_id"] for c in citations}, retriever.chunks)
     note = coverage_note(cov)
     map_tokens = sum(m["tokens"] for m in maps)
@@ -293,10 +298,11 @@ def run_wide(question: str, concepts: list[dict], retriever, answer: bool = True
     trace.update({"maps": [{k: v for k, v in m.items() if k != "extract"} for m in maps],
                   "coverage": cov, "retried_truncated": red["retried"], "ungrounded_refs": ungrounded,
                   "answer_truncated": bool(resp.get("truncated")),
-                  "map_truncated": sum(m["truncated"] for m in maps)})
-    return {"question": question, "answer": flag_ungrounded(text, ungrounded) + note, "raw_answer": raw + note,
+                  "map_truncated": sum(m["truncated"] for m in maps),
+                  **({"verification": done["verification"]} if done else {})})
+    return {"question": question, "answer": (text if checked else flag_ungrounded(text, ungrounded)) + note, "raw_answer": raw + note,
             "citations": citations, "ungrounded_refs": ungrounded, "llm": resp,
             "sources_sent": [c["chunk_id"] for c in sources], "retrieved": retrieved,
             "retried_truncated": red["retried"], "trace": trace,
-            "tokens": map_tokens + resp.get("prompt_tokens", 0) + resp.get("completion_tokens", 0),
+            "tokens": map_tokens + resp.get("prompt_tokens", 0) + resp.get("completion_tokens", 0) + done.get("check_tokens", 0),
             "seconds": round(time.time() - t0, 2)}

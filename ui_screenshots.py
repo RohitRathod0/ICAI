@@ -13,9 +13,11 @@ from __future__ import annotations
 import argparse
 import json
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import uvicorn
 
@@ -23,6 +25,9 @@ import app as app_mod
 import config
 import llm
 import refs
+
+sys.path.append(str(Path(__file__).parent / "tests"))
+import fake_check  # noqa: E402
 
 QUESTION = ("How is goodwill treated after an amalgamation under AS 14 and after a business combination "
             "under Ind AS 103? Work out the yearly charge on goodwill of Rs. 50 lakh.")
@@ -73,10 +78,17 @@ SUBS = [{"query": "Goodwill on amalgamation under AS 14", "level": "CA Inter", "
          "subjects": ["Financial Reporting"], "framework": "Ind AS"}]
 
 
+GAP = {"sentences": [1], "part": "When may goodwill be reversed?", "query": "late search"}
+
+
 class FakeRetriever:
     chunks = CHUNKS
+    gpu = SimpleNamespace(fresh_pass=None, **{k: lambda *a: None for k in ("reset", "stage", "close", "summary")})
+    passes: list = []                 # per late search on the Space: did the page send a new GPU pass
 
     def retrieve(self, query, filters=None, k=8, trace=None):
+        if query == GAP["query"] and self.gpu.fresh_pass:
+            self.passes.append(self.gpu.fresh_pass() is not None)
         if trace is not None:
             trace["query"] = query
         want = "sample-fr-ch07#04" if "reversal" in query else None
@@ -88,7 +100,8 @@ class FakeRetriever:
 
 
 class FakeLLM:
-    """mode: "ok" (Gemini answers), "gemini_limit" (it is at its daily limit, Haiku answers) or "error"."""
+    """mode: "ok" (Gemini answers), "gemini_limit" (it is at its daily limit, Haiku answers), "gap" (the check after the
+    answer finds a part that is not covered and a standard no source gives), "unchecked" (that check fails) or "error"."""
     mode = "ok"
     checks = 0
 
@@ -104,13 +117,15 @@ class FakeLLM:
             miss = {"i": 2, "covered": self.checks > 1, "missing": "reversal of an impairment loss on goodwill",
                     "rewrite": "reversal of impairment loss goodwill"}
             text = json.dumps({"sub_questions": [{"i": 1, "covered": True}, miss]})
-        elif self.mode == "error":
+        elif role == "verify" and self.mode != "unchecked":
+            return fake_check.reply(messages, ["Ind AS 36"] if self.mode == "gap" else [], [GAP] if self.mode == "gap" else [])
+        elif self.mode == "error" or role == "verify":
             raise llm.HaikuStop("Haiku API error (answer): APIConnectionError: Connection error.")
         elif self.mode == "gemini_limit" and str(model).startswith("gemini"):
             raise llm.DailyLimitError("Gemini daily quota used up")
         else:
             time.sleep(1.2)          # long enough to see the running state
-            text = ANSWER
+            text = "The sources do not say when goodwill may be reversed.\n\n" + ANSWER + " See Ind AS 36." if self.mode == "gap" else ANSWER
         return {"text": text, "prompt_tokens": 10, "completion_tokens": 5, "seconds": 0.0, "finish_reason": "stop"}
 
 
@@ -122,6 +137,7 @@ def start_app(fake: FakeLLM, wrap=lambda web: web) -> tuple[uvicorn.Server, str]
                                       "resets_at": "2027-01-01T00:00:00-08:00"}
     config.APP_ANSWER_MODEL = "gemini-helium"
     config.APP_ACCESS_CODE = CODE
+    config.COUNTERS_BUCKET = ""          # no sync of the real counters
     refs.nodes_of = lambda ids: []
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -156,6 +172,19 @@ def hf_frame(browser, fake: FakeLLM, expect) -> None:
             seen["token"] = route.request.all_headers().get("x-zerogpu-token", "")
         route.fulfill(response=route.fetch(url=route.request.url.replace("https://demo.hf.space", url), max_redirects=0, headers={
             **route.request.all_headers(), "host": "demo.hf.space", "x-forwarded-proto": "https"}))
+    # not through serve(): it passes on whole responses, and this needs the stream while the answer is still running
+    config.ON_SPACE, fake.mode = False, "gap"
+    page = browser.new_page()
+    page.goto(url)
+    page.fill("#code", CODE)
+    page.click("#unlock")
+    page.wait_for_selector("#askCard", state="visible")
+    page.fill("#q", QUESTION)
+    page.click("#ask")
+    page.wait_for_selector("#answerCard", state="visible", timeout=25_000)
+    expect(FakeRetriever.passes == [True], f"no new GPU pass from the page for the late search: {FakeRetriever.passes}")
+    page.close()
+    config.ON_SPACE, fake.mode = True, "ok"
     for query, signed_in in (("", True), ("?signed-out", False)):
         ctx = browser.new_context()
         ctx.route("https://huggingface.co/**", lambda r: r.fulfill(body=HF_PAGE, content_type="text/html"))
@@ -284,6 +313,22 @@ def run(out: Path, channel: str) -> list[Path]:
         expect("20 of 20 used" in page.inner_text("#quota"), "fallback: the footer does not show the used-up quota")
         expect(not page.is_visible("#errorCard"), "fallback shown as an error")
         shot(page, "desktop-haiku-fallback", full=False)
+        page.context.close()
+
+        fake.mode = "gap"
+        page = new_page(DESKTOP)
+        ask(page)
+        expect("Not confirmed: Ind AS 36 was not found" in page.inner_text("#notices"), "no notice for an unconfirmed reference")
+        expect("Ind AS 36 (not confirmed by the sources)." in page.inner_text("#answer"), "the sentence is not marked")
+        page.click("#traceDetails summary")
+        expect("Searched again: " + GAP["part"] in page.inner_text("#traceDetails"), "the trace does not show the repair search")
+        shot(page, "desktop-not-confirmed")
+        page.context.close()
+
+        fake.mode = "unchecked"
+        page = new_page(MOBILE)
+        ask(page)
+        expect("Not checked." in page.inner_text("#notices") and page.is_visible("#answer"), "no notice when the check failed")
         page.context.close()
 
         fake.mode = "error"

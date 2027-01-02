@@ -190,6 +190,10 @@ When not covered, give:
 - "missing": the legal or accounting concept that is needed, in the technical vocabulary the study material would use, naming the section, rule or standard when you know it (e.g. "double jeopardy - section 26 of the General Clauses Act"; "capitalisation of borrowing costs - AS 16").
 - "rewrite": a short search query in that technical vocabulary, without the scenario's names or amounts.
 Return JSON: {"sub_questions": [{"i": 1, "covered": true, "missing": "", "rewrite": ""}]}"""
+# The app's version (checked=True): only a missing rule counts as missing, never its application.
+SUFFICIENCY_CHECKED = SUFFICIENCY.replace("""decide "covered": true only if its excerpts state the rule, provision, standard or method the sub-question needs (the excerpts need not contain the question's own names or figures).""",
+    """decide "covered": true if its excerpts state the governing rule, provision, standard or principle. Applying that rule to the question's facts or figures is the answer's job, so these are never missing: the computation itself, a worked example, an example with the same figures or facts, a case like the question's. Decide false only when the rule itself, or a rate, threshold or exception the sub-question turns on, is in none of its excerpts.""")
+assert SUFFICIENCY_CHECKED != SUFFICIENCY
 
 
 def _excerpt(c: dict) -> str:
@@ -199,14 +203,15 @@ def _excerpt(c: dict) -> str:
     return f"({c['doc_id']}{' | ' + head if head else ''}) {c['text']}"
 
 
-def check_sufficiency(question: str, subs: list[dict], rankings: list[list[dict]], show: int) -> tuple[list[dict], dict]:
+def check_sufficiency(question: str, subs: list[dict], rankings: list[list[dict]], show: int,
+                      prompt: str = SUFFICIENCY) -> tuple[list[dict], dict]:
     """One LLM call: covered / missing + technical term, per sub-question."""
     parts = [f"Question:\n{question}\n"]
     for i, (sub, rank) in enumerate(zip(subs, rankings), 1):
         ev = "\n".join(f"  [{i}.{j}] {_excerpt(c)}" for j, c in enumerate(rank[:show], 1)) or "  (no excerpts)"
         parts.append(f"Sub-question {i}: {sub['query']}\nExcerpts:\n{ev}\n")
     try:
-        resp = llm.chat([{"role": "system", "content": SUFFICIENCY}, {"role": "user", "content": "\n".join(parts)}],
+        resp = llm.chat([{"role": "system", "content": prompt}, {"role": "user", "content": "\n".join(parts)}],
                         model=config.SUFFICIENCY_MODEL, json_mode=True, max_tokens=3000, role="sufficiency")
     except llm.DailyLimitError:
         raise
@@ -297,7 +302,7 @@ def _no_progress(event: dict) -> None:
 
 def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = True,
         loop: bool = False, progress=None, routed: bool = False, wide: bool = False,
-        on_fallback=None, answer_model: str | None = None, wide_route: bool = True) -> dict:
+        on_fallback=None, answer_model: str | None = None, wide_route: bool = True, checked: bool = False) -> dict:
     """answer=False stops after retrieval (planner/sufficiency calls only): for cheap recall runs.
     loop=True adds the Phase 5 sufficiency loop after the Phase 4 retrieval.
     progress(event: dict), if given, is called at each stage (the app's live progress stream).
@@ -309,7 +314,8 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     answers narrow questions and HARD_LLM_MODEL the others.
     wide_route=False (the app) sends a question routed "wide" down the Phase 5 path too, so it costs one
     call of the answer model; wide=True still forces wide.py.
-    on_fallback (the app only): let Haiku answer when an optional answer model fails."""
+    on_fallback (the app only): let Haiku answer when an optional answer model fails.
+    checked (the app only): the newer sufficiency and framework rules, and verify.py after the answer."""
     from retrieve import Retriever
 
     emit = progress or _no_progress
@@ -325,14 +331,14 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
             import wide as wide_path
 
             out = wide_path.run_wide(question, routing["concepts"], retriever, answer=answer, progress=emit,
-                                     on_fallback=on_fallback)
+                                     on_fallback=on_fallback, checked=checked)
             route_tokens = routing["prompt_tokens"] + routing["completion_tokens"]
             out["trace"].update(_route_trace(routing))
             out["tokens"] += route_tokens
             out["seconds"] = round(time.time() - t0, 2)
             return out
         if routing["route"] == "narrow":
-            return _run_narrow(question, retriever, k, answer, routing, emit, t0, on_fallback, answer_model)
+            return _run_narrow(question, retriever, k, answer, routing, emit, t0, on_fallback, answer_model, checked)
     emit({"stage": "planning"})
     catalog = subject_catalog(retriever.chunks)
     subs, plan_resp = plan(question, catalog)
@@ -358,7 +364,7 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
     if loop:
         trace["phase4_retrieved"] = [c["chunk_id"] for c in chunks]
         rankings, loop_trace, loop_tokens = sufficiency_loop(question, subs, rankings, retriever, k, keeps,
-                                                             progress=emit)
+                                                             progress=emit, checked=checked)
         trace.update(loop_trace)
         chunks = select(base, rankings, k)
     if not answer:
@@ -367,23 +373,24 @@ def run(question: str, retriever=None, k: int = config.FINAL_K, answer: bool = T
                 "tokens": route_tokens + plan_tokens + loop_tokens, "seconds": round(time.time() - t0, 2)}
     emit({"stage": "answering", "n_sources": len(chunks)})
     out = generate(question, chunks, model=answer_model or config.HARD_LLM_MODEL, retriever=retriever,
-                   checklist=[s["query"] for s in subs], on_fallback=on_fallback)
+                   checklist=[s["query"] for s in subs], on_fallback=on_fallback, checked=checked, progress=emit)
     out.update({
         "question": question,
         "retrieved": [c["chunk_id"] for c in chunks],
         "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
                   "retried_truncated": out["retried_truncated"],
                   "answer_truncated": out.get("answer_truncated", False),
-                  "ungrounded_refs": out["ungrounded_refs"],
+                  "ungrounded_refs": out["ungrounded_refs"], **_check_trace(out),
                   **({"answer_step": out["answer_step"]} if out.get("answer_step") else {})},
-        "tokens": route_tokens + plan_tokens + loop_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
+        "tokens": route_tokens + plan_tokens + loop_tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"]
+                  + out.get("check_tokens", 0),
         "seconds": round(time.time() - t0, 2),
     })
     return out
 
 
 def _run_narrow(question: str, retriever, k: int, answer: bool, routing: dict, emit, t0: float,
-                on_fallback=None, answer_model: str | None = None) -> dict:
+                on_fallback=None, answer_model: str | None = None, checked: bool = False) -> dict:
     """The baseline for a question routed "narrow": its search and answer call, plus the router's trace and tokens."""
     emit({"stage": "retrieving", "sub": 1, "of": 1, "query": question})
     rtrace: dict = {}
@@ -395,15 +402,20 @@ def _run_narrow(question: str, retriever, k: int, answer: bool, routing: dict, e
                 "retrieved": [c["chunk_id"] for c in chunks], "trace": trace, "tokens": tokens,
                 "seconds": round(time.time() - t0, 2)}
     emit({"stage": "answering", "n_sources": len(chunks)})
-    out = generate(question, chunks, model=answer_model or config.LLM_MODEL, retriever=retriever, on_fallback=on_fallback)
+    out = generate(question, chunks, model=answer_model or config.LLM_MODEL, retriever=retriever, on_fallback=on_fallback,
+                   checked=checked, progress=emit)
     out.update({"question": question, "retrieved": [c["chunk_id"] for c in chunks],
                 "trace": {**trace, "sources_dropped": len(chunks) - len(out["sources_sent"]),
                           "retried_truncated": out["retried_truncated"],
                           "answer_truncated": out.get("answer_truncated", False),
-                          "ungrounded_refs": out["ungrounded_refs"]},
-                "tokens": tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"],
+                          "ungrounded_refs": out["ungrounded_refs"], **_check_trace(out)},
+                "tokens": tokens + out["llm"]["prompt_tokens"] + out["llm"]["completion_tokens"] + out.get("check_tokens", 0),
                 "seconds": round(time.time() - t0, 2)})
     return out
+
+
+def _check_trace(out: dict) -> dict:
+    return {"verification": out["verification"]} if "verification" in out else {}
 
 
 def _route_trace(routing: dict) -> dict:
@@ -414,7 +426,7 @@ def _route_trace(routing: dict) -> dict:
 
 
 def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]], retriever, k: int,
-                     keeps: list, progress=None) -> tuple[list[list[dict]], dict, int]:
+                     keeps: list, progress=None, checked: bool = False) -> tuple[list[list[dict]], dict, int]:
     """Check -> expand/rewrite missing sub-questions, at most MAX_HOPS rounds."""
     emit = progress or _no_progress
     show = max(2, min(4, CHECK_CHUNKS // len(subs)))
@@ -424,7 +436,8 @@ def sufficiency_loop(question: str, subs: list[dict], rankings: list[list[dict]]
     verdicts = None
     for hop in range(1, MAX_HOPS + 1):
         emit({"stage": "sufficiency", "hop": hop, "status": "checking"})
-        verdicts, resp = check_sufficiency(question, subs, rankings, show)
+        verdicts, resp = check_sufficiency(question, subs, rankings, show,
+                                           SUFFICIENCY_CHECKED if checked else SUFFICIENCY)
         tokens += resp["prompt_tokens"] + resp["completion_tokens"]
         missing = [v for v in verdicts if not v["covered"]]
         entry = {"hop": hop, "coverage": verdicts, "actions": []}
