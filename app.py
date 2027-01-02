@@ -357,6 +357,8 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
             return {"status": "ok", "access": "code needed"}
         return {"status": "ok", "access": "ok", "system": app.state.system, "reasoning_effort": config.REASONING_EFFORT,
                 "router": app.state.router, "wide_mode": True, "gradio": app.state.gradio,
+                "quality_pass": int(config.APP_QUALITY_PASS),
+                "coverage_repair": int(config.APP_QUALITY_PASS and config.APP_COVERAGE_REPAIR),
                 "retriever_loaded": app.state.retriever is not None,
                 "busy": app.state.lock.locked(),
                 "gemini_quota": (llm.gemini_quota(config.APP_ANSWER_MODEL)

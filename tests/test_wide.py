@@ -243,7 +243,9 @@ def _events(body):
     return out
 
 
-def test_app_stream_wide_event_order_and_payload(fake_refs, monkeypatch):
+@pytest.mark.parametrize("on", [False, True])
+def test_app_stream_wide_event_order_and_payload(fake_refs, monkeypatch, on):
+    monkeypatch.setattr(config, "APP_QUALITY_PASS", on)
     chat, state = fake_chat_factory(cite=(1, 2))
     monkeypatch.setattr(llm, "chat", chat)
     with TestClient(app_mod.create_app(retriever=FakeRetriever(), system="phase5", router=True)) as c:
@@ -251,7 +253,7 @@ def test_app_stream_wide_event_order_and_payload(fake_refs, monkeypatch):
         evs = _events(c.get("/ask/stream", params={"question": "Related parties across all frameworks?", "wide": True}).text)
     names = [e for e, _ in evs]
     assert names == (["started", "routing", "route"] + ["breadth_retrieving"] * 3 + ["docs_found"]
-                     + ["mapping"] * 20 + ["reducing", "verifying", "done"])
+                     + ["mapping"] * 20 + ["reducing"] + ["verifying"] * on + ["done"])
     assert evs[2][1]["route"] == "wide" and evs[6][1] == {**evs[6][1], "found": 24, "mapped": 20}
     res = evs[-1][1]["result"]
     assert set(res) == {"answer", "citations", "unverified_refs", "coverage", "trace", "seconds", "fallback",

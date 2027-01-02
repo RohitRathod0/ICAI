@@ -185,13 +185,14 @@ def test_with_the_repair_off_the_answer_keeps_its_gap_and_nothing_is_searched(mo
     assert out["report"]["not_covered"] == ["p"] and out["report"]["repairs"] == []
 
 
-def test_the_repair_is_off_unless_asked_for():
-    for value, on in ((None, "False"), ("1", "True")):
-        env = {k: v for k, v in os.environ.items() if k != "COVERAGE_REPAIR"} | ({"COVERAGE_REPAIR": value} if value else {})
-        if value is None:
-            env["COVERAGE_REPAIR"] = ""                # a line in the developer's .env must not count here
-        code = "import config; print(config.APP_QUALITY_PASS, config.APP_COVERAGE_REPAIR)"
-        assert subprocess.run([sys.executable, "-c", code], env=env | {"QUALITY_PASS": "1"}, capture_output=True, text=True, cwd=config.PROJECT_DIR).stdout.split() == ["True", on]
+@pytest.mark.parametrize("value, on", [(None, "False"), ("0", "False"), ("1", "True")])
+def test_the_pass_and_the_repair_are_off_unless_asked_for(value, on):
+    names = ("QUALITY_PASS", "COVERAGE_REPAIR")
+    env = {k: v for k, v in os.environ.items() if k not in names} | ({n: value for n in names} if value else {})
+    code = ("import dotenv; dotenv.load_dotenv = lambda *a, **k: False\n"                 # the defaults, not the developer's .env
+            "import config; print(config.APP_QUALITY_PASS, config.APP_COVERAGE_REPAIR)")
+    got = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=config.PROJECT_DIR)
+    assert got.stdout.split() == [on, on], got.stderr
 
 
 def test_a_repair_without_a_real_quote_is_not_used(monkeypatch):

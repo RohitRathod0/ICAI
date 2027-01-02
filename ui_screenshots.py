@@ -100,7 +100,8 @@ class FakeRetriever:
 
 
 class FakeLLM:
-    """mode: "ok" (Gemini answers), "gemini_limit" (it is at its daily limit, Haiku answers), "gap" (the check after the
+    """mode: "ok" (Gemini answers), "gemini_limit" (it is at its daily limit, Haiku answers), "ungrounded" (it names a
+    standard that no source has); with the optional quality pass: "gap" (the check after the
     answer finds a part that is not covered and a standard no source gives), "unchecked" (that check fails) or "error"."""
     mode = "ok"
     checks = 0
@@ -125,7 +126,8 @@ class FakeLLM:
             raise llm.DailyLimitError("Gemini daily quota used up")
         else:
             time.sleep(1.2)          # long enough to see the running state
-            text = "The sources do not say when goodwill may be reversed.\n\n" + ANSWER + " See Ind AS 36." if self.mode == "gap" else ANSWER
+            text = "The sources do not say when goodwill may be reversed.\n\n" + ANSWER if self.mode == "gap" else ANSWER
+            text += " See Ind AS 36." if self.mode in ("gap", "ungrounded") else ""
         return {"text": text, "prompt_tokens": 10, "completion_tokens": 5, "seconds": 0.0, "finish_reason": "stop"}
 
 
@@ -137,7 +139,7 @@ def start_app(fake: FakeLLM, wrap=lambda web: web) -> tuple[uvicorn.Server, str]
                                       "resets_at": "2027-01-01T00:00:00-08:00"}
     config.APP_ANSWER_MODEL = "gemini-helium"
     config.APP_ACCESS_CODE = CODE
-    config.APP_COVERAGE_REPAIR = True    # off by default; here its steps are checked too
+    config.APP_QUALITY_PASS, config.APP_COVERAGE_REPAIR = False, True    # the pass is on for the modes that test it only
     config.COUNTERS_BUCKET = ""          # no sync of the real counters
     refs.nodes_of = lambda ids: []
     with socket.socket() as s:
@@ -174,7 +176,7 @@ def hf_frame(browser, fake: FakeLLM, expect) -> None:
         route.fulfill(response=route.fetch(url=route.request.url.replace("https://demo.hf.space", url), max_redirects=0, headers={
             **route.request.all_headers(), "host": "demo.hf.space", "x-forwarded-proto": "https"}))
     # not through serve(): it passes on whole responses, and this needs the stream while the answer is still running
-    config.ON_SPACE, fake.mode = False, "gap"
+    config.ON_SPACE, config.APP_QUALITY_PASS, fake.mode = False, True, "gap"
     page = browser.new_page()
     page.goto(url)
     page.fill("#code", CODE)
@@ -185,7 +187,7 @@ def hf_frame(browser, fake: FakeLLM, expect) -> None:
     page.wait_for_selector("#answerCard", state="visible", timeout=25_000)
     expect(FakeRetriever.passes == [True], f"no new GPU pass from the page for the late search: {FakeRetriever.passes}")
     page.close()
-    config.ON_SPACE, fake.mode = True, "ok"
+    config.ON_SPACE, config.APP_QUALITY_PASS, fake.mode = True, False, "ok"
     for query, signed_in in (("", True), ("?signed-out", False)):
         ctx = browser.new_context()
         ctx.route("https://huggingface.co/**", lambda r: r.fulfill(body=HF_PAGE, content_type="text/html"))
@@ -316,7 +318,18 @@ def run(out: Path, channel: str) -> list[Path]:
         shot(page, "desktop-haiku-fallback", full=False)
         page.context.close()
 
-        fake.mode = "gap"
+        fake.mode = "ungrounded"
+        page = new_page(DESKTOP)
+        ask(page)
+        expect("Unverified reference: Ind AS 36 is not stated in any source the answer cites" in page.inner_text("#notices"), "no warning for an unverified reference")
+        expect("not confirmed" not in page.inner_text("#answer").lower(), "the default app changed the answer")
+        page.click("#traceDetails summary")
+        expect("Check against the sources" not in page.inner_text("#traceDetails"), "the default app shows the optional check")
+        odd = page.evaluate("""refText("Assumed, not in the sources: the rate is 12%", {trace: {}}).join(" ")""")
+        expect(odd.startswith("Unverified assumption: the rate is 12%. This was not found"), f"wrong assumption warning: {odd}")
+        page.context.close()
+
+        config.APP_QUALITY_PASS, fake.mode = True, "gap"
         page = new_page(DESKTOP)
         ask(page)
         expect("Not confirmed: Ind AS 36 was not found" in page.inner_text("#notices"), "no notice for an unconfirmed reference")
@@ -332,7 +345,7 @@ def run(out: Path, channel: str) -> list[Path]:
         expect("Not checked." in page.inner_text("#notices") and page.is_visible("#answer"), "no notice when the check failed")
         page.context.close()
 
-        fake.mode = "error"
+        config.APP_QUALITY_PASS, fake.mode = False, "error"
         page = new_page(MOBILE)
         ask(page, "#errorCard")
         rows = page.locator("#progress > *")

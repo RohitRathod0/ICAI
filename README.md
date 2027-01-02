@@ -8,7 +8,7 @@ Question answering over ICAI CA Intermediate and CA Final study material. Answer
 
 The app runs on a free Hugging Face ZeroGPU Space: the same FastAPI app, page and retrieval models as on the laptop. On 20 evaluation questions the Space found the same 12 chunks as the laptop every time.
 
-- **Daily GPU quota:** the search uses the visitor's own free ZeroGPU time, which is limited in minutes (5 a day when signed in to a free Hugging Face account, 2 without) and in the number of runs. **Sign in and use the link above**, not the bare `hf.space` address: only the page on huggingface.co tells the app's GPU calls who is signed in. The line under the Ask button says whether you were recognised, without using any GPU time. A question takes one GPU run, from its first search to its last. Only the optional repair (`COVERAGE_REPAIR=1`) needs a second, short run.
+- **Daily GPU quota:** the search uses the visitor's own free ZeroGPU time, which is limited in minutes (5 a day when signed in to a free Hugging Face account, 2 without) and in the number of runs. **Sign in and use the link above**, not the bare `hf.space` address: only the page on huggingface.co tells the app's GPU calls who is signed in. The line under the Ask button says whether you were recognised, without using any GPU time. A question takes one GPU run, from its first search to its last. Only the optional repair (`QUALITY_PASS=1` with `COVERAGE_REPAIR=1`) needs a second, short run.
 - **When ZeroGPU refuses,** the same models run on a [Modal](https://modal.com) T4 instead (`modal_gpu.py`), if it is set up. If that fails too, the page says "Temporarily busy"; there is no lower-quality answer without reranking. The Space's log has one `[gpu]` line per question: path, signed in or not, runs and seconds.
 - **Gemini:** the 20 free calls a day are shared by everyone; after that Claude Haiku answers.
 - **Time per question:** 72 to 121 s in the live test, of which routing, planning and searching took 2.5 to 4 s. The rest is Gemini writing the answer.
@@ -76,10 +76,10 @@ flowchart TD
     A -. any error, or no reply in 120 s .-> AH[Claude Haiku answers<br/>from the same sources]
     AH --> C
     A --> C[Citation mapping<br/>n -> level / paper / chapter / para]
-    C --> V[Haiku checks every rate, limit, date,<br/>section and standard against the sources;<br/>code confirms the numbers]
-    V -. a part is not covered,<br/>only with COVERAGE_REPAIR=1 .-> RP[One search per missing part,<br/>Haiku rewrites only those sentences]
-    V --> O[Answer + citations<br/>+ Not confirmed notices]
-    RP --> O
+    C --> V[Grounding check<br/>every section / standard in the answer<br/>must be in a cited chunk]
+    V --> O[Answer + citations<br/>+ Unverified reference warnings]
+    C -. only with QUALITY_PASS=1 .-> QP[Haiku checks figures and references<br/>against the sources instead]
+    QP -.-> O
 ```
 
 | Phase | Modules | What it does |
@@ -89,8 +89,8 @@ flowchart TD
 | 3. Eval harness | `eval_set.py`, `eval.py` | 50 hand-reviewed questions; recall, correctness and citation judges; per-question checkpointing |
 | 4. Decomposition agent | `agent.py` | Planner with filters, retrieval per sub-question, merge |
 | 5. Reference graph + sufficiency loop | `refs.py`, `agent.py` | At most 3 hops: follow cited sections and standards, else rewrite the query |
-| 6. Citations, grounding, app | `answer.py`, `app.py`, `static/index.html` | Unverified-reference check by string match (evaluation runs), FastAPI with live progress (SSE), single-page UI |
-| Quality pass, added after the evaluation (app only) | `verify.py`, `agent.py`, `answer.py` | See [Improvements after the evaluation](#improvements-after-the-evaluation) |
+| 6. Citations, grounding, app | `answer.py`, `app.py`, `static/index.html` | Unverified-reference check, FastAPI with live progress (SSE), single-page UI |
+| Optional quality pass, off by default | `verify.py`, `agent.py`, `answer.py` | See [Optional quality pass](#optional-quality-pass-added-after-the-evaluation) |
 | Router and wide questions | `agent.py` (router), `wide.py` | A small router call labels each question. In the app, narrow questions take the Phase 2 baseline and all others Phase 5. The page's wide-mode checkbox forces the map-reduce path instead, for one concept across 3 or more frameworks, laws or standards (the evaluation's "routed" rows send wide questions there on their own): find documents for every concept, ask each document only about its own concept, combine the extracts, and report which documents were used |
 
 ## Corpus
@@ -158,17 +158,17 @@ Environment settings (the main ones; `.env.example` has all of them):
 | `GEMINI_DAILY_LIMIT` | `20` | The limit the footer shows; `0` for a paid key |
 | `HAIKU_SPEND_CAP_USD` | `2.0` | Total Anthropic spend over the life of `data/haiku_spend.json`. Calls stop when it is reached |
 | `ROUTER` | `1` | Routes each question: narrow to the baseline, everything else to `SYSTEM`. `0` sends everything to `SYSTEM`. The page's wide-mode checkbox forces `wide.py` either way; that path runs on Haiku alone |
-| `QUALITY_PASS` | `1` | The check after the answer, with the newer sufficiency and framework rules. `0`: the app answers as evaluated |
-| `COVERAGE_REPAIR` | `0` | `1`: also search again for the parts an answer calls not covered, and rewrite those sentences |
+| `QUALITY_PASS` | `0` | `0`: the app works as evaluated. `1`: the optional check after the answer, with the newer sufficiency and framework rules |
+| `COVERAGE_REPAIR` | `0` | With `QUALITY_PASS=1`: `1` also makes the app search again for the parts an answer calls not covered, and rewrite those sentences |
 | `PLANNER_MODEL`, `SUFFICIENCY_MODEL` | `claude-haiku-5-5` | The planner's model also routes. The provider follows from the model name |
 | `LLM_MODEL`, `HARD_LLM_MODEL`, `JUDGE_MODEL` | `claude-haiku-5-5` | Evaluation runs only: answer model, answer model for every route except narrow, judge |
 | `ANSWER_PROMPT` | `v3` | Answer prompt version |
 
 API (with `APP_ACCESS_CODE` set, send the code as the header `X-Access-Code`; the page uses a cookie from `POST /access {"code": "..."}`):
 
-- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, source, chunk_id, snippet}], unverified_refs, coverage, trace, seconds, fallback, answered_by}`. `answered_by` is `{model, name}`; `fallback` is null, or `{from, to, reason}` when Haiku had to step in. `source` is the label in parts: `{level, subject, chapter_unit, para}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`; two sources with the same label get `(part 1)`, `(part 2)`. `unverified_refs` lists the figures and references that no source confirms; `trace.verification` has the whole check.
-- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `routing`, `route`, `planning`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, `verifying`, with `COVERAGE_REPAIR=1` also `repairing` and `completing`, then `done` (with the `/ask` payload) or `error` (`title` and `hint` in plain words, `message` with the technical detail). `fallback` comes in between when Haiku takes over. With wide mode on, the stream has `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and the payload carries `coverage`: the documents used and those found but not used, with the reason.
-- `GET /health` returns `access` (`ok` or `code needed`) and, with the code, the system, the model per role and `gemini_quota`: `{model, used, limit, resets_at}`.
+- `POST /ask {"question": "...", "wide": false}` returns `{answer, citations: [{n, label, source, chunk_id, snippet}], unverified_refs, coverage, trace, seconds, fallback, answered_by}`. `answered_by` is `{model, name}`; `fallback` is null, or `{from, to, reason}` when Haiku had to step in. `source` is the label in parts: `{level, subject, chapter_unit, para}`. `answer` carries the labels inline, e.g. `[Final / FR / Ch 13-U2 / para 5.5]`; two sources with the same label get `(part 1)`, `(part 2)`. `unverified_refs` lists the sections and standards that no cited source names, and rules the answer assumed; with `QUALITY_PASS=1` it lists the figures and references that no source confirms, and `trace.verification` has the whole check.
+- `GET /ask/stream?question=...&wide=false` sends Server-Sent Events as the question runs: `started`, `routing`, `route`, `planning`, `sub_questions`, `retrieving`, `sufficiency`, `following_refs` or `rewriting`, `answering`, then `done` (with the `/ask` payload) or `error` (`title` and `hint` in plain words, `message` with the technical detail). `fallback` comes in between when Haiku takes over. With `QUALITY_PASS=1`, `verifying` follows the answer, and with `COVERAGE_REPAIR=1` also `repairing` and `completing`. With wide mode on, the stream has `breadth_retrieving` (per concept), `docs_found`, `mapping` (document i of N) and `reducing` instead, and the payload carries `coverage`: the documents used and those found but not used, with the reason.
+- `GET /health` returns `access` (`ok` or `code needed`) and, with the code, the system, the model per role, `quality_pass` and `coverage_repair` (0 or 1) and `gemini_quota`: `{model, used, limit, resets_at}`.
 
 The Haiku fallback exists only in the app. In an evaluation run an error stops the run, so its results never mix models.
 
@@ -443,14 +443,14 @@ Tried and left out: a calculator, worked-example templates and a per-sub-questio
 
 <!-- EVAL:END -->
 
-## Improvements after the evaluation
+## Optional quality pass, added after the evaluation
 
-These changes came after the runs above and are in the app only; `eval.py` still runs the system as it was evaluated. Retrieval and models are unchanged.
+**Off by default: the submitted app uses the evaluated prompts, search loop and warnings.** `QUALITY_PASS=1` turns the pass on. It came after the runs above and `eval.py` never uses it. Retrieval and models are unchanged.
 
-**Result: no measurable gain in correctness on 10 development questions** (0.82 before, 0.77 with everything on, 0.72 as the app is set now; the differences are within the noise, see below). Unsupported figures went from 1 to 0. The repair (2) is **off by default**, because of its extra time and GPU quota and because it can leave a table that contradicts the text. The check (1) and the rules (3, 4) are on.
+**Result: no measurable gain in correctness on 10 development questions** (0.82 without the pass, 0.77 with everything on, 0.72 without the repair; the differences are within the noise, see below). Unsupported figures went from 1 to 0. That is why the pass is off. The repair (2) has its own switch, because of its extra time and GPU quota and because it can leave a table that contradicts the text.
 
 1. **Check of figures and references** (`verify.py`). Code lists the rates, periods, dates, cited amounts and section, rule or standard numbers that are in the answer but not in the question. Amounts without a citation and the working of calculations are not checked. One Haiku call names the source that states each of them, and code confirms that the number is really there. An item that no source gives is taken out of its sentence, which then says so, or is marked "not confirmed by the sources". This replaces the string-match warnings.
-2. **Repair of missing parts, off by default (`COVERAGE_REPAIR=1` turns it on).** When the answer says that the sources do not cover a part, one search is made for that part. Haiku must quote the rule it found, code confirms the quote, and only the sentences about that part are rewritten. A repair that would remove something else is not used. Gemini is not called again, because of its 20 calls a day.
+2. **Repair of missing parts** (only with `COVERAGE_REPAIR=1` as well). When the answer says that the sources do not cover a part, one search is made for that part. Haiku must quote the rule it found, code confirms the quote, and only the sentences about that part are rewritten. A repair that would remove something else is not used. Gemini is not called again, because of its 20 calls a day.
 3. **Sufficiency.** A sub-question counts as covered when the governing rule is in the excerpts. A worked example with other numbers is no longer "missing".
 4. **Framework by level.** Inter questions are answered under AS, Final questions under Ind AS, unclear ones briefly under both.
 
@@ -470,7 +470,7 @@ These changes came after the runs above and are in the app only; `eval.py` still
 | w01 | wide | 0.75 → 0.67 | 59/64 → 57/64 | 0 of 18 → 0 of 19 |
 | **All (10)** | | **0.82 → 0.77** | **0.84 → 0.77** | **1 of 29 → 0 of 28** |
 
-**With the repair off, as submitted:** correctness 0.72, citation precision 0.79, unsupported 0 of 28. Only q14 and q51 differ from the table: q14 stays at 0.50 and q51 is 0.50 either way.
+**With `QUALITY_PASS=1` alone (no repair):** correctness 0.72, citation precision 0.79, unsupported 0 of 28. Only q14 and q51 differ from the table: q14 stays at 0.50 and q51 is 0.50 either way.
 
 **There is no measurable gain.** The differences are within the noise of 10 questions judged once, which also means that a small loss cannot be ruled out:
 
@@ -481,10 +481,12 @@ These changes came after the runs above and are in the app only; `eval.py` still
 
 How the numbers were made: "before" is the saved Gemini answer from the 20-question test above, "after" a new Gemini answer with the same plan. f02 (new answer lost in a crash) and w01 (wide mode, answered by Haiku) use the saved answer with the check applied. The checker was corrected while reading these same questions, so they are not a clean test. The check adds one Haiku call, about $0.002 and 1 to 6 seconds; a repair would bring that to about $0.01 and 10 to 40 seconds.
 
-**Haiku cost per question in the app**, worked out from the saved log of real calls: about $0.002 for a narrow question, $0.004 for a usual one (router, planner, 1.4 sufficiency checks, claim check), $0.006 when Haiku also writes the answer because Gemini cannot, and $0.015 in wide mode.
+**Haiku cost per question in the app**, worked out from the saved log of real calls: about $0.003 for a usual one (router, planner, 2.1 sufficiency checks), $0.005 when Haiku also writes the answer because Gemini cannot, and $0.009 in wide mode. A narrow question costs almost nothing while Gemini answers. With `QUALITY_PASS=1` a usual question costs about $0.004 and a wide one $0.015.
 
 ## Known gaps
 
+- **Conflicting sources in the corpus.** The study material is not equally up to date everywhere, and the system does not notice when two chapters disagree. Example: the penalty for the company under section 124(7) of the Companies Act (unpaid dividend). CA Inter Advanced Accounting Ch 11 Unit 1 still has the older text, a fine of ₹5 lakh to ₹25 lakh; Corporate and Other Laws Ch 8 has the current one, a penalty of ₹1 lakh plus ₹500 a day, at most ₹10 lakh. An answer can cite the outdated text, and the citation is then correct for its source. Planned fix: prefer the law's own chapter and show both texts when they differ.
+- **Audit procedures are found less reliably.** For a sub-question on how to audit an item, such as the verification steps in Auditing and Ethics Ch 5, the search can miss the passage, and the answer then says that the sources do not cover it or leaves steps out.
 - **Repairs are written by the small model** (only with `COVERAGE_REPAIR=1`). In one of the test runs a repair of q14 drew the wrong conclusion from a correct rule; since then it has to quote the rule and apply it first. A table row can keep its "not in sources" note although the text below it was completed.
 - **Income-tax Act 2025 vs 1961.** The CA Inter Income-tax study material follows the Income-tax Act, 2025 (new section numbers, "tax year"). Every Suggested Answer and MTP (May 24 to May 26) follows the Income-tax Act, 1961. The 3 eval questions affected (q01, q09, q27) are tagged `act_mismatch`, and every metric is reported with and without them. The material has no old-to-new crosswalk: there are only 6 inline mentions, covering 5 sections, so none is built.
 - **Two truncated source PDFs.** `FR Ch 13 Unit 2` and `FM Ch 9 Unit 3` are one-page PDFs whose other pages were removed from the file; OCR cannot recover them. Download them again from the ICAI BoS site.

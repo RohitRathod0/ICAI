@@ -322,7 +322,11 @@ function withNumbers(res, mark) {
   return text;
 }
 const place = (c) => `${c.source.level} / ${c.source.subject} / ${c.source.chapter_unit} / ${c.source.para}`;
-const refText = (r) => ["Not confirmed:", `${r} was not found in the sources. Check it before relying on it.`];
+// trace.verification: from the optional quality pass; without it the warnings come from string matching
+const refText = (r, res) => res.trace.verification ? ["Not confirmed:", `${r} was not found in the sources. Check it before relying on it.`]
+  : /^Assumed, not in the sources/.test(r)
+  ? ["Unverified assumption:", `${r.replace(/^Assumed, not in the sources:\s*/, "")}. This was not found in the sources. Check it before relying on it.`]
+  : ["Unverified reference:", `${r} is not stated in any source the answer cites. Check it before relying on it.`];
 function fallbackText(f) {
   const from = /^gemini/.test(f.from) ? "Gemini" : f.from;
   const why = { limit: `${from} has reached its usage limit for now`, unavailable: `${from} is not responding right now`,
@@ -347,7 +351,7 @@ function renderAnswer(res) {
     : '<p class="meta">This answer cites no sources, so check it against the study material before relying on it.</p>';
   $("notices").innerHTML = (res.fallback ? `<div class="note info"><strong>Haiku stepped in.</strong> ${esc(fallbackText(res.fallback))}</div>` : "") +
     (res.trace.verification && res.trace.verification.error ? '<div class="note warn"><strong>Not checked.</strong> The figures and section numbers in this answer could not be checked against the sources this time.</div>' : "") +
-    (res.unverified_refs || []).map((r) => { const [head, rest] = refText(r); return `<div class="note warn"><strong>${head}</strong> ${esc(rest)}</div>`; }).join("");
+    (res.unverified_refs || []).map((r) => { const [head, rest] = refText(r, res); return `<div class="note warn"><strong>${head}</strong> ${esc(rest)}</div>`; }).join("");
   document.querySelectorAll("#answer .chip, #sources .src").forEach((el) => el.addEventListener("click", () => toggleSnippet(el)));
 }
 function chip(idx) {
@@ -370,7 +374,7 @@ function toggleSnippet(el) {
 // ---- copy: the answer with [1] marks, its warnings and the numbered source list, as plain text
 function copyText(res) {
   const parts = [withNumbers(res, (idx) => `[${idx + 1}]`).trim()];
-  if ((res.unverified_refs || []).length) parts.push(res.unverified_refs.map((r) => refText(r).join(" ")).join("\n"));
+  if ((res.unverified_refs || []).length) parts.push(res.unverified_refs.map((r) => refText(r, res).join(" ")).join("\n"));
   if (res.citations.length) parts.push("Sources\n" + res.citations.map((c, idx) => `${idx + 1}. ${place(c)}`).join("\n"));
   return parts.join("\n\n");
 }

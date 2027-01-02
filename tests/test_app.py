@@ -10,6 +10,12 @@ import fake_check
 import llm
 import refs
 
+@pytest.fixture(autouse=True)
+def quality_pass(no_access_code, monkeypatch):
+    """Most tests here run with the optional pass; the ones named "as_evaluated" run the default."""
+    monkeypatch.setattr(config, "APP_QUALITY_PASS", True)
+
+
 SUFFICIENCY_HEAD = "You check whether retrieved"
 PLANNER_HEAD = "You plan retrieval"
 
@@ -114,6 +120,37 @@ def test_health():
     assert h["reasoning_effort"] and set(h["models"]["providers"]) == {"answer", "planner", "sufficiency"}
     assert h["models"]["answer"] == GEMINI and h["models"]["planner"] == h["models"]["sufficiency"] == "claude-haiku-5-5"
     assert set(h["gemini_quota"]) == {"model", "used", "limit", "resets_at"}
+
+
+@pytest.mark.parametrize("on, repair, shown", [(False, False, (0, 0)), (False, True, (0, 0)), (True, False, (1, 0)), (True, True, (1, 1))])
+def test_health_shows_the_quality_pass(monkeypatch, on, repair, shown):
+    monkeypatch.setattr(config, "APP_QUALITY_PASS", on)
+    monkeypatch.setattr(config, "APP_COVERAGE_REPAIR", repair)
+    with _client() as c:
+        h = c.get("/health").json()
+    assert (h["quality_pass"], h["coverage_repair"]) == shown
+
+
+def test_the_default_app_answers_as_evaluated(fake_llm, monkeypatch):
+    """Evaluated prompts, string-match warnings, no check after the answer."""
+    import agent
+    import answer
+    monkeypatch.setattr(config, "APP_QUALITY_PASS", False)
+    inner, seen = llm.chat, []
+
+    def chat(messages, role=None, **kw):
+        seen.append((role, messages[0]["content"]))
+        return inner(messages, role=role, **kw)
+    monkeypatch.setattr(llm, "chat", chat)
+    with _client() as c:
+        evs = _events(c.get("/ask/stream", params={"question": "Goodwill AS vs Ind AS, and the overloaded truck?"}).text)
+    assert [e for e, _ in evs] == ["started", "planning", "sub_questions", "retrieving", "retrieving", "sufficiency", "sufficiency", "rewriting",
+                                   "sufficiency", "sufficiency", "answering", "done"]
+    res = evs[-1][1]["result"]
+    _check_payload(res)
+    assert res["unverified_refs"] == ["Section 999"] and "not confirmed" not in res["answer"] and "verification" not in res["trace"]
+    assert not {r for r, _ in seen} & {"verify", "repair"} and not any(answer.FRAMEWORK_RULE in s for _, s in seen)
+    assert {s for r, s in seen if r == "sufficiency"} == {agent.SUFFICIENCY}
 
 
 def test_ask_phase5_payload_citations_and_unverified_refs(fake_llm):
