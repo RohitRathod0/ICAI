@@ -1,5 +1,8 @@
 """verify.py: the check of figures and references, and the repair of uncovered parts. Fake LLM and search."""
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -26,6 +29,11 @@ class Search:
     def retrieve(self, query, filters=None, k=12, trace=None):
         self.queries.append(query)
         return self.hits[:k]
+
+
+@pytest.fixture(autouse=True)
+def repair_on(no_access_code, monkeypatch):
+    monkeypatch.setattr(config, "APP_COVERAGE_REPAIR", True)
 
 
 def fake(monkeypatch, *checks, repair=None, rule="a penalty of Rs. 1 lakh"):
@@ -165,6 +173,25 @@ def test_a_repair_that_takes_something_away_is_dropped_whole(monkeypatch, change
     fake(monkeypatch, ({}, {}, [{"sentences": [2], "part": "p", "query": "q"}]), repair=[change, {"sentence": 2, "text": "The penalty is Rs. 1 lakh [2]."}])
     out = verify.finish("Q", raw, [A], Search())
     assert out["raw"] == raw and out["report"]["repair_dropped"] is True
+
+
+def test_with_the_repair_off_the_answer_keeps_its_gap_and_nothing_is_searched(monkeypatch):
+    monkeypatch.setattr(config, "APP_COVERAGE_REPAIR", False)
+    raw, s, stages = "The fee is 12%. The sources do not state the penalty.", Search(), []
+    seen = fake(monkeypatch, ({"12%": ("rule", 0, "")}, {}, [{"sentences": [2], "part": "p", "query": "q"}]))
+    out = verify.finish("Q", raw, [A], s, lambda e: stages.append(e["stage"]))
+    assert out["raw"] == raw.replace("12%.", "12% (not confirmed by the sources).") and out["flagged"] == ["12%"]      # the check still runs
+    assert s.queries == [] and [r for r, _ in seen] == ["verify"] and stages == ["verifying"]
+    assert out["report"]["not_covered"] == ["p"] and out["report"]["repairs"] == []
+
+
+def test_the_repair_is_off_unless_asked_for():
+    for value, on in ((None, "False"), ("1", "True")):
+        env = {k: v for k, v in os.environ.items() if k != "COVERAGE_REPAIR"} | ({"COVERAGE_REPAIR": value} if value else {})
+        if value is None:
+            env["COVERAGE_REPAIR"] = ""                # a line in the developer's .env must not count here
+        code = "import config; print(config.APP_QUALITY_PASS, config.APP_COVERAGE_REPAIR)"
+        assert subprocess.run([sys.executable, "-c", code], env=env | {"QUALITY_PASS": "1"}, capture_output=True, text=True, cwd=config.PROJECT_DIR).stdout.split() == ["True", on]
 
 
 def test_a_repair_without_a_real_quote_is_not_used(monkeypatch):

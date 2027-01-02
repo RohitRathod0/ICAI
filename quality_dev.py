@@ -31,6 +31,7 @@ QIDS = "q03 q29 q35 q24 q14 q46 q51 f02 f09 w01".split()
 KINDS = dict(zip(QIDS, ("simple", "numerical", "numerical", "multi-hop", "cross-doc", "composed", "composed", "Final", "Final, composed", "wide")))
 MODEL, MAX_GEMINI = "gemini-helium", 10
 OUT = ev.RUNS_DIR / "quality-dev"
+config.APP_COVERAGE_REPAIR = True          # measured with the repair; the app has it off by default
 # after = the same saved answer with verify.py: w01 (wide mode runs on Haiku, no Gemini) and f02 (its new answer was lost
 # in a crash, and the 10 calls were used up)
 SAVED_DRAFT = ("w01", "f02")

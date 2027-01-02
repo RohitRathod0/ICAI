@@ -10,3 +10,5 @@ def no_access_code(monkeypatch):
     monkeypatch.setattr(config, "OTHER_COUNTERS_DIR", None)
     monkeypatch.setattr(config, "COUNTERS_BUCKET", "")
     monkeypatch.setattr(config, "ON_SPACE", False)
+    monkeypatch.setattr(config, "APP_QUALITY_PASS", True)
+    monkeypatch.setattr(config, "APP_COVERAGE_REPAIR", False)

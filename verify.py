@@ -7,7 +7,7 @@
        in another source it was given  the missing citation is added
        in no source                    the sentence is rewritten to say the material does not give it; when that
                                        would break a calculation, it is marked "not confirmed by the sources"
-  2. repair(): for each part of the question the answer says the sources do not cover: one targeted search. Then
+  2. repair(), only with COVERAGE_REPAIR=1 (off by default): for each part of the question the answer says the sources do not cover: one targeted search. Then
      one Haiku call rewrites only the sentences that depend on those parts. Their figures go through check() too.
 
 The sentences are numbered, so a change always lands on the sentence it is meant for; everything else in the
@@ -422,7 +422,7 @@ def finish(question: str, raw: str, chunks: list[dict], retriever=None, progress
         result["report"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
         return result
     parts = found["not_covered"][:MAX_REPAIRS]
-    if parts and retriever is not None:
+    if parts and retriever is not None and config.APP_COVERAGE_REPAIR:
         report = result["report"]
         try:
             fixed = repair(question, pieces, parts, result["chunks"], retriever, emit)

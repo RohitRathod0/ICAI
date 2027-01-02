@@ -137,6 +137,7 @@ def start_app(fake: FakeLLM, wrap=lambda web: web) -> tuple[uvicorn.Server, str]
                                       "resets_at": "2027-01-01T00:00:00-08:00"}
     config.APP_ANSWER_MODEL = "gemini-helium"
     config.APP_ACCESS_CODE = CODE
+    config.APP_COVERAGE_REPAIR = True    # off by default; here its steps are checked too
     config.COUNTERS_BUCKET = ""          # no sync of the real counters
     refs.nodes_of = lambda ids: []
     with socket.socket() as s:

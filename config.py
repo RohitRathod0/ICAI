@@ -215,9 +215,11 @@ ROUTER_MAX_TOKENS = 4000            # below the NVIDIA floor on purpose; a cut r
 # app: route each question: narrow -> baseline, everything else -> SYSTEM (wide.py only with the page's
 # wide-mode checkbox). ROUTER=0: always SYSTEM.
 APP_ROUTER = os.environ.get("ROUTER", "1") == "1"
-# app: check every answer's figures and references, repair the parts it calls "not covered" (verify.py), and use
-# the newer sufficiency and framework rules. QUALITY_PASS=0: the system as evaluated, which is what eval.py runs.
+# app: check every answer's figures and references (verify.py), and use the newer sufficiency and framework rules. QUALITY_PASS=0: the system as evaluated, which is what eval.py runs.
 APP_QUALITY_PASS = os.environ.get("QUALITY_PASS", "1") == "1"
+# app, with the check on: search again for the parts the answer calls "not covered" and rewrite those sentences. Off:
+# on the Space it takes a second GPU run, and a table can keep saying "not in sources" above the completed text.
+APP_COVERAGE_REPAIR = os.environ.get("COVERAGE_REPAIR", "0") == "1"
 VERIFY_MODEL = HAIKU_MODEL
 
 # --- Wide questions (wide.py) ----------------------------------------------
