@@ -237,6 +237,19 @@ def test_without_a_secret_only_the_setup_page_is_served(space_app, monkeypatch):
     assert served["forwarded_allow_ips"] == "10.0.0.0/8"          # never "*": visitors could fake their address
 
 
+def test_with_all_secrets_the_page_asks_through_gradio(space_app, monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "APP_ACCESS_CODE"):
+        monkeypatch.setenv(name, "k")
+    monkeypatch.setattr(space_app, "load", FakeRetriever)
+    monkeypatch.setattr(app_mod, "allow_answer_model", lambda: None)
+    served = {}
+    monkeypatch.setattr(space_app.uvicorn, "run", lambda web, **k: served.update(web=web))
+    space_app.main()
+    web = served["web"]
+    assert web.state.gradio and "/gradio" in [getattr(r, "path", "") for r in web.routes]
+    assert [m.cls for m in web.user_middleware].count(space_app.spaces.zero.ZeroGPUMiddleware) == 1
+
+
 def test_a_question_runs_in_the_context_of_its_request(monkeypatch):
     """ZeroGPU reads the visitor from a context variable, which a plain thread would not see."""
     from contextvars import ContextVar

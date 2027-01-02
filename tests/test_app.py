@@ -206,7 +206,7 @@ def test_bad_system_and_index_page():
         app_mod.create_app(retriever=FakeRetriever(), system="phase9")
     with _client() as c:
         r = c.get("/")
-    assert r.status_code == 200 and "EventSource" in r.text
+    assert r.status_code == 200 and "/ask/stream" in r.text
 
 
 def test_subject_abbreviation_fallback():

@@ -8,7 +8,7 @@ Question answering over ICAI CA Intermediate and CA Final study material. Answer
 
 The app runs on a free Hugging Face ZeroGPU Space: the same FastAPI app, page and retrieval models as on the laptop. On 20 evaluation questions the Space found the same 12 chunks as the laptop every time.
 
-- **Daily GPU quota:** the search uses the visitor's own free ZeroGPU time, which is limited in minutes (5 a day when signed in to a free Hugging Face account, 2 without) and in the number of runs. **Sign in and use the link above**, not the bare `hf.space` address: only the page on huggingface.co tells the app's GPU calls who is signed in. A question takes one GPU run, from its first search to its last.
+- **Daily GPU quota:** the search uses the visitor's own free ZeroGPU time, which is limited in minutes (5 a day when signed in to a free Hugging Face account, 2 without) and in the number of runs. **Sign in and use the link above**, not the bare `hf.space` address: only the page on huggingface.co tells the app's GPU calls who is signed in. The line under the Ask button says whether you were recognised, without using any GPU time. A question takes one GPU run, from its first search to its last.
 - **When ZeroGPU refuses,** the same models run on a [Modal](https://modal.com) T4 instead (`modal_gpu.py`), if it is set up. If that fails too, the page says "Temporarily busy"; there is no lower-quality answer without reranking. The Space's log has one `[gpu]` line per question: path, signed in or not, runs and seconds.
 - **Gemini:** the 20 free calls a day are shared by everyone; after that Claude Haiku answers.
 - **Time per question:** 72 to 121 s in the live test, of which routing, planning and searching took 2.5 to 4 s. The rest is Gemini writing the answer.
@@ -22,7 +22,7 @@ To deploy your own (`HF_TOKEN` with write access in `.env`, account older than 3
 3. Set `COUNTERS_BUCKET=<you>/icai-tutor-counters` in the laptop's `.env` and run `python counters.py`. The Space makes no Haiku calls before it can read the laptop's total. Run it again after an evaluation on the laptop.
 4. Optional, the second GPU: make a [Modal](https://modal.com) account (Starter plan: $30 of compute free each month; it needs a card, so set a workspace budget). Run `python -m modal setup` and `python -m modal deploy modal_gpu.py`, then add the secrets `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` to the Space.
 
-`space_app.py` is the Space's entry point; `space/` holds its settings and package list.
+`space_app.py` is the Space's entry point; `space_gradio.py` puts the questions through Gradio, whose own browser client is how Hugging Face recognises a visitor; `space/` holds its settings and package list.
 
 ## Backup: laptop + ngrok
 

@@ -318,7 +318,8 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
     app.state.retriever = retriever
     app.state.system = system
     app.state.router = router
-    gate = AccessGate(config.APP_ACCESS_CODE)
+    app.state.gate = gate = AccessGate(config.APP_ACCESS_CODE)
+    app.state.gradio = False               # True on the Space: questions go through Gradio (space_gradio.py)
     app.state.lock = threading.Lock()      # one question at a time: the models share one GPU
 
     @contextmanager
@@ -350,7 +351,7 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
             gate.set_cookie(request, response, False)         # an old cookie must not count as a wrong try again
             return {"status": "ok", "access": "code needed"}
         return {"status": "ok", "access": "ok", "system": app.state.system, "reasoning_effort": config.REASONING_EFFORT,
-                "router": app.state.router, "wide_mode": True,
+                "router": app.state.router, "wide_mode": True, "gradio": app.state.gradio,
                 "retriever_loaded": app.state.retriever is not None,
                 "busy": app.state.lock.locked(),
                 "gemini_quota": (llm.gemini_quota(config.APP_ANSWER_MODEL)
@@ -372,14 +373,16 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
             except llm.DailyLimitError as exc:
                 raise HTTPException(503, f"LLM provider limit reached: {exc}") from exc
 
-    @app.get("/ask/stream", dependencies=[Depends(gate.require)])
-    async def ask_stream(question: str = Query(..., min_length=1, max_length=4000), wide: bool = False):
-        q = _question(question)
+    def start_question(q: str, wide: bool) -> queue.Queue:
+        """Answer in a thread; the queue gets (event, data) pairs, the last one done, error or renew."""
         events: queue.Queue = queue.Queue()
         t0 = time.time()
 
+        def now() -> float:
+            return round(time.time() - t0, 1)
+
         def progress(event: dict) -> None:
-            events.put(("progress", {**event, "t": round(time.time() - t0, 1)}))
+            events.put((event["stage"], {**event, "t": now()}))
 
         def work() -> None:
             with turn():
@@ -388,30 +391,31 @@ def create_app(retriever=None, system: str | None = None, router: bool | None = 
                     return
                 progress({"stage": "started", "system": app.state.system, "wide": wide})
                 try:
-                    events.put(("done", run_question(q, app.state.retriever, app.state.system, progress,
-                                                     router=app.state.router, wide=wide)))
+                    result = run_question(q, app.state.retriever, app.state.system, progress, router=app.state.router, wide=wide)
+                    events.put(("done", {"stage": "done", "t": now(), "result": result}))
                 except Exception as exc:       # reported to the page, not swallowed
                     events.put(("error", {"stage": "error", **friendly_error(exc),
                                           "message": f"{type(exc).__name__}: {exc}"[:500]}))
 
         # in a copy of the request's context: on ZeroGPU it says whose GPU quota the search uses
         threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True).start()
+        return events
+
+    app.state.start_question = start_question
+
+    @app.get("/ask/stream", dependencies=[Depends(gate.require)])
+    async def ask_stream(question: str = Query(..., min_length=1, max_length=4000), wide: bool = False):
+        events = start_question(_question(question), wide)
 
         async def stream():
-            while True:
+            event = ""
+            while event not in ("done", "error", "renew"):
                 try:
-                    kind, data = await asyncio.to_thread(events.get, True, KEEPALIVE_S)
+                    event, data = await asyncio.to_thread(events.get, True, KEEPALIVE_S)
                 except queue.Empty:
                     yield ": keep-alive\n\n"
                     continue
-                if kind == "progress":
-                    yield _sse(data["stage"], data)
-                elif kind == "done":
-                    yield _sse("done", {"stage": "done", "t": round(time.time() - t0, 1), "result": data})
-                    return
-                else:                               # error, renew
-                    yield _sse(kind, data)
-                    return
+                yield _sse(event, data)
 
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

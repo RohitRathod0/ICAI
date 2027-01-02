@@ -114,7 +114,7 @@ class FakeLLM:
         return {"text": text, "prompt_tokens": 10, "completion_tokens": 5, "seconds": 0.0, "finish_reason": "stop"}
 
 
-def start_app(fake: FakeLLM) -> tuple[uvicorn.Server, str]:
+def start_app(fake: FakeLLM, wrap=lambda web: web) -> tuple[uvicorn.Server, str]:
     def no_client(*a, **kw):
         raise AssertionError("ui_screenshots.py must never build a real LLM client")
     llm.chat, llm.client, llm._haiku_client = fake, no_client, no_client
@@ -126,7 +126,7 @@ def start_app(fake: FakeLLM) -> tuple[uvicorn.Server, str]:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(app_mod.create_app(FakeRetriever(), "phase5", router=True),
+    server = uvicorn.Server(uvicorn.Config(wrap(app_mod.create_app(FakeRetriever(), "phase5", router=True)),
                                            host="127.0.0.1", port=port, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
     while not server.started:
@@ -138,33 +138,50 @@ HF_PAGE = """<iframe src="https://demo.hf.space/" style="width:900px;height:900p
 addEventListener("message", (e) => {
   if (e.origin !== "https://demo.hf.space") return;
   if (e.data === "supports-zerogpu-headers") e.source.postMessage("supports-zerogpu-headers", e.origin);
-  if (e.data === "zerogpu-headers") e.ports[0].postMessage({"x-zerogpu-token": "visitor-token", "x-zerogpu-uuid": "u1"});
+  if (e.data === "zerogpu-headers") e.ports[0].postMessage(location.search ? {"x-zerogpu-uuid": "u1"} : {"x-zerogpu-token": "visitor-token", "x-zerogpu-uuid": "u1"});
 });</script>"""
 
 
-def hf_frame(browser, url: str, expect) -> None:
-    """The page inside a stand-in for huggingface.co: it must ask that page for the visitor's GPU headers and send
-    them with the question. Both sites are answered here, nothing goes out."""
+def hf_frame(browser, fake: FakeLLM, expect) -> None:
+    """The Space's page inside a stand-in for huggingface.co: Gradio's client must ask that page who is signed in and send
+    the answer with the question, and the progress must arrive. Both sites are answered here, nothing goes out."""
+    import space_gradio
+
     config.ON_SPACE = True
-    ctx = browser.new_context()
-    asked = []
+    seen = {"token": ""}
+    server, url = start_app(fake, lambda web: space_gradio.mount(web, lambda: "user" if seen["token"] else "anonymous"))
 
     def serve(route):
-        if "/ask/stream" in route.request.url:
-            asked.append(route.request.all_headers())
-        route.fulfill(response=route.fetch(url=route.request.url.replace("https://demo.hf.space", url)))
-    ctx.route("https://huggingface.co/**", lambda r: r.fulfill(body=HF_PAGE, content_type="text/html"))
-    ctx.route("https://demo.hf.space/**", serve)
-    page = ctx.new_page()
-    page.goto("https://huggingface.co/spaces/demo")
-    frame = page.frame_locator("iframe")
-    frame.locator("#code").fill(CODE)
-    frame.locator("#unlock").click()
-    frame.locator("#q").fill(QUESTION)
-    frame.locator("#ask").click()
-    frame.locator("#answerCard").wait_for(state="visible", timeout=20_000)
-    expect(len(asked) == 1 and asked[0].get("x-zerogpu-token") == "visitor-token", "framed: the visitor's GPU headers were not sent")
-    ctx.close()
+        if "/queue/join" in route.request.url:
+            seen["token"] = route.request.all_headers().get("x-zerogpu-token", "")
+        route.fulfill(response=route.fetch(url=route.request.url.replace("https://demo.hf.space", url), max_redirects=0, headers={
+            **route.request.all_headers(), "host": "demo.hf.space", "x-forwarded-proto": "https"}))
+    for query, signed_in in (("", True), ("?signed-out", False)):
+        ctx = browser.new_context()
+        ctx.route("https://huggingface.co/**", lambda r: r.fulfill(body=HF_PAGE, content_type="text/html"))
+        ctx.route("https://demo.hf.space/**", serve)
+        page = ctx.new_page()
+        outside = []
+        page.on("request", lambda r: None if r.url.startswith(("https://demo.hf.space", "https://huggingface.co/spaces/demo", "data:"))
+                else outside.append(r.url))
+        page.goto("https://huggingface.co/spaces/demo" + query)
+        frame = page.frame_locator("iframe")
+        frame.locator("#code").fill(CODE)
+        frame.locator("#unlock").click()
+        frame.locator("#account").wait_for(state="visible", timeout=20_000)
+        text = frame.locator("#account").inner_text()
+        expect(("your Hugging Face account" in text) == signed_in, f"framed: wrong account line: {text}")
+        if signed_in:
+            seen["token"] = ""
+            frame.locator("#q").fill(QUESTION)
+            frame.locator("#ask").click()
+            frame.locator("#answerCard").wait_for(state="visible", timeout=20_000)
+            expect(seen["token"] == "visitor-token", "framed: the visitor's token was not sent with the question")
+            steps = frame.locator("#progress > *").count()
+            expect(steps >= 8, f"framed: only {steps} progress steps arrived")
+        expect(not outside, f"framed: outside requests: {outside}")
+        ctx.close()
+    server.should_exit = True
     config.ON_SPACE = False
 
 
@@ -282,7 +299,7 @@ def run(out: Path, channel: str) -> list[Path]:
         page.wait_for_selector("#answerCard", state="visible", timeout=20_000)
         expect(not page.is_visible("#errorCard"), "the error stayed after a successful retry")
         page.context.close()
-        hf_frame(browser, url, expect)
+        hf_frame(browser, fake, expect)
         browser.close()
     server.should_exit = True
     if problems:

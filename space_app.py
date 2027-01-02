@@ -2,8 +2,8 @@
 steps (query embedding, reranking) sent to ZeroGPU.
 
 ZeroGPU lends a GPU only while a @spaces.GPU function runs, in a forked process that already has the models, so
-only the texts and the scores travel. spaces' middleware tells it who is asking: the visitor's own daily quota
-is used.
+only the texts and the scores travel. The page asks through Gradio (space_gradio.py), which tells ZeroGPU who is
+asking: a signed-in visitor's own daily quota is used.
 
 Expects two mounts: /icai-index (the private index dataset, read-only; copied to local disk at the start) and
 /state (the private counters bucket: this copy writes /state/space, the laptop writes /state/laptop).
@@ -38,6 +38,7 @@ from fastapi.responses import PlainTextResponse
 
 import app as icai
 import config
+import space_gradio
 from retrieve import Retriever
 
 REQUIRED = ("ANTHROPIC_API_KEY", "GEMINI_API_KEY", "APP_ACCESS_CODE")
@@ -238,8 +239,9 @@ def main() -> None:
     else:
         RETRIEVER = load()
         icai.allow_answer_model()
-        web = icai.create_app(RETRIEVER)
-    web.add_middleware(spaces.zero.ZeroGPUMiddleware)             # also reports the start to ZeroGPU
+        web = space_gradio.mount(icai.create_app(RETRIEVER), visitor)
+    if not any(m.cls is spaces.zero.ZeroGPUMiddleware for m in web.user_middleware):       # mounting Gradio adds it
+        web.add_middleware(spaces.zero.ZeroGPUMiddleware)         # also reports the start to ZeroGPU
     # Hugging Face adds the real visitor address last in X-Forwarded-For and forwards from 10.x: uvicorn then takes
     # that one, not an address the visitor wrote there, so the limit on wrong codes holds
     uvicorn.run(web, host="0.0.0.0", port=7860, proxy_headers=True, forwarded_allow_ips="10.0.0.0/8")

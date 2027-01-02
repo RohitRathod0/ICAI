@@ -185,6 +185,7 @@
     </div>
     <p class="meta status"><span id="status" role="status">Most answers take about a minute, long calculations two or more.</span>
       <span class="num hidden" id="timer">0 s</span></p>
+    <p class="meta hidden" id="account"></p>
     <div class="examples" id="examples">
       <p class="meta" id="examplesTitle">Or start from an example:</p>
       <div role="group" aria-labelledby="examplesTitle">
@@ -450,10 +451,12 @@ $("gate").addEventListener("submit", async (ev) => {
 });
 
 // ---- on load and after each answer: is the code needed, and the footer with today's Gemini calls (counted by the app)
+let useGradio = false;
 async function showQuota() {
   let q = null, access = "ok";
-  try { const h = await (await fetch("/health")).json(); q = h.gemini_quota; access = h.access || access; } catch (e) {}
+  try { const h = await (await fetch("/health")).json(); q = h.gemini_quota; access = h.access || access; useGradio = Boolean(h.gradio); } catch (e) {}
   openGate(access === "ok");
+  if (useGradio && $("account").dataset.visitor !== "user") showAccount();
   show("quota", Boolean(q));
   if (!q) return;
   const at = new Date(q.resets_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -534,32 +537,49 @@ function ask(q, wide) {
   connect(q, wide);
 }
 
-// On Hugging Face the page sits in a frame on huggingface.co, which knows who is signed in. Asked for them, it
-// hands out headers that make the search use that visitor's own GPU time (the way Gradio's pages do it). Without
-// them Hugging Face sees only an IP address, whose few runs are soon gone.
-const HF = "https://huggingface.co", framed = location.hostname.endsWith(".hf.space") && window.parent !== window;
-let gpuHeadersOffered = false;
-if (framed) {
-  addEventListener("message", (e) => {
-    if (e.origin === HF && e.source === window.parent && e.data === "supports-zerogpu-headers") gpuHeadersOffered = true;
-  });
-  window.parent.postMessage("supports-zerogpu-headers", HF);
+// On Hugging Face the questions go through Gradio's own client: it asks the huggingface.co page around this one who is
+// signed in, so that the search uses that visitor's own GPU time. Loaded once the app is open.
+let gradio = null;
+function loadGradio() {
+  return gradio ||= import("/gradio_client.js").then(({ Client }) => Client.connect(location.origin + "/gradio", { events: ["data", "status"], record_history: false }));
 }
-function gpuHeaders() {
-  if (!gpuHeadersOffered) return Promise.resolve({});
-  return new Promise((resolve) => {
-    const channel = new MessageChannel(), late = setTimeout(() => resolve({}), 4000);
-    channel.port1.onmessage = (e) => { clearTimeout(late); channel.port1.close(); resolve(e.data || {}); };
-    window.parent.postMessage("zerogpu-headers", HF, [channel.port2]);
-  });
+// whose GPU time a question would use; takes none itself
+async function showAccount() {
+  let who = "", space = "";
+  try {
+    const app = await loadGradio();
+    for (let i = 0; i < 20 && window.parent !== window && !window.supports_zerogpu_headers; i++) await new Promise((r) => setTimeout(r, 100));
+    ({ visitor: who, space } = (await app.predict("/account", {})).data[0]);
+  } catch (e) { console.warn(e); gradio = null; }
+  const el = $("account");
+  el.dataset.visitor = who;
+  el.innerHTML = who === "user" ? "Search GPU time: your Hugging Face account."
+    : "Search GPU time: <strong>you are not recognised as signed in</strong>, so searches may be refused. Sign in to Hugging Face, open " +
+      `<a href="https://huggingface.co/spaces/${esc(space)}" target="_top">the app's huggingface.co page</a> and reload it.`;
+  show("account", true);
+}
+async function connectGradio(q, wide, mine, lost) {
+  const job = (await loadGradio()).submit("/ask", { question: q, wide });
+  mine.close = () => job.return();
+  let seen = 0;
+  for await (const m of job) {
+    if (es !== mine) return;
+    if (m.type === "status" && m.stage === "error") { console.warn(m.message); break; }
+    const e = m.type === "data" && m.data[0];
+    if (!e || e.n <= seen) continue;                                // the last event comes twice
+    seen = e.n;
+    onEvent(e.event, e.data, q, wide);
+  }
+  lost();
 }
 
-// the event stream, read with fetch: EventSource cannot send headers
+// the event stream: through Gradio on Hugging Face, from /ask/stream elsewhere
 async function connect(q, wide) {
   const abort = new AbortController(), mine = es = { close: () => abort.abort() };
   const lost = () => { if (es === mine) fail("The connection to the app was lost", "Check that the app is still running, then try again. If it asks for the access code, enter it again."); };
   try {
-    const r = await fetch(`/ask/stream?question=${encodeURIComponent(q)}${wide ? "&wide=true" : ""}`, { headers: await gpuHeaders(), signal: abort.signal });
+    if (useGradio) return await connectGradio(q, wide, mine, lost);
+    const r = await fetch(`/ask/stream?question=${encodeURIComponent(q)}${wide ? "&wide=true" : ""}`, { signal: abort.signal });
     if (!r.ok) return lost();
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     for (let text = ""; es === mine;) {
